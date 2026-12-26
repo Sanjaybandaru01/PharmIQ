@@ -42,8 +42,19 @@ def test_storage_provider_selects_vercel_blob_supabase_s3_and_blocks_ephemeral_o
     class _BlobNotFound(Exception):
         pass
 
+    def _fake_put_blob(pathname, body, *, access, content_type=None, add_random_suffix=False, allow_overwrite=False):
+        assert access == "private"
+        assert add_random_suffix is False
+        assert allow_overwrite is True
+        return MagicMock(pathname=pathname)
+
+    def _fake_get_blob(url_or_pathname, *, access):
+        assert access == "private"
+        return MagicMock(body=b"blob-rx")
+
     mock_sync = MagicMock()
-    mock_sync.get_blob.return_value = MagicMock(body=b"blob-rx")
+    mock_sync.put_blob.side_effect = _fake_put_blob
+    mock_sync.get_blob.side_effect = _fake_get_blob
     mock_blob_mod = MagicMock(sync=mock_sync, BlobNotFoundError=_BlobNotFound)
     mock_vercel_pkg = MagicMock(blob=mock_blob_mod)
     with patch.dict("sys.modules", {"vercel": mock_vercel_pkg, "vercel.blob": mock_blob_mod}):

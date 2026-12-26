@@ -200,7 +200,11 @@ class VercelBlobPrivateStorage(ObjectStorageProvider):
     """Stores sensitive files in a private Vercel Blob store using BLOB_READ_WRITE_TOKEN."""
 
     def __init__(self, token: str = ""):
+        import os
+
         self.token = token.strip() or None
+        if self.token and not os.environ.get("BLOB_READ_WRITE_TOKEN"):
+            os.environ["BLOB_READ_WRITE_TOKEN"] = self.token
 
     @staticmethod
     def _run_sync(fn, *args, **kwargs):
@@ -224,7 +228,6 @@ class VercelBlobPrivateStorage(ObjectStorageProvider):
             content_type=media_type or "application/octet-stream",
             add_random_suffix=False,
             allow_overwrite=True,
-            token=self.token,
         )
         return object_key
 
@@ -232,7 +235,7 @@ class VercelBlobPrivateStorage(ObjectStorageProvider):
         from vercel.blob import BlobNotFoundError, sync as vblob
 
         try:
-            result = self._run_sync(vblob.get_blob, object_key, access="private", token=self.token)
+            result = self._run_sync(vblob.get_blob, object_key, access="private")
             return result.body
         except BlobNotFoundError as exc:
             raise FileNotFoundError(f"Object not found: {object_key}") from exc
@@ -240,7 +243,7 @@ class VercelBlobPrivateStorage(ObjectStorageProvider):
     def delete_object(self, object_key: str) -> None:
         from vercel.blob import sync as vblob
 
-        self._run_sync(vblob.delete_blob, object_key, token=self.token)
+        self._run_sync(vblob.delete_blob, object_key)
 
     def get_signed_access_url(self, object_key: str, viewer_user_id: str) -> str:
         settings = get_settings()
