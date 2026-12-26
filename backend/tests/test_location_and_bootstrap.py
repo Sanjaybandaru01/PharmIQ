@@ -28,40 +28,86 @@ def test_bootstrap_reference_catalogue_has_zero_demo_users_or_pharmacies(tmp_pat
 
 
 def test_initial_admin_setup_works_once_and_locks_afterwards(client, db_session):
+    from app.core.config import get_settings
+
     # Remove seeded test admin to simulate a fresh zero-admin installation
     db_session.query(User).filter(User.role == "ADMIN").delete()
     db_session.commit()
 
-    status_before = client.get("/api/v1/auth/system-status")
-    assert status_before.status_code == 200
-    assert status_before.json()["has_admin"] is False
+    settings = get_settings()
+    orig_token = settings.ADMIN_SETUP_TOKEN
+    try:
+        # 1. Fail-closed when ADMIN_SETUP_TOKEN is not configured on the server
+        settings.ADMIN_SETUP_TOKEN = ""
+        status_disabled = client.get("/api/v1/auth/system-status")
+        assert status_disabled.status_code == 200
+        assert status_disabled.json() == {"has_admin": False, "setup_enabled": False}
 
-    create_resp = client.post(
-        "/api/v1/auth/setup-admin",
-        json={
-            "full_name": "Primary Operator",
-            "email": "operator@pharmiq.in",
-            "mobile_number": "+919900001111",
-            "password": "StrongAdminPassword@123",
-        },
-    )
-    assert create_resp.status_code == 201, create_resp.text
-    assert create_resp.json()["user"]["role"] == "ADMIN"
+        disabled_resp = client.post(
+            "/api/v1/auth/setup-admin",
+            json={
+                "full_name": "Primary Operator",
+                "email": "operator@pharmiq.in",
+                "mobile_number": "+919900001111",
+                "password": "StrongAdminPassword@123",
+            },
+        )
+        assert disabled_resp.status_code == 403
+        assert disabled_resp.json()["error"]["code"] == "ADMIN_SETUP_DISABLED"
 
-    status_after = client.get("/api/v1/auth/system-status")
-    assert status_after.json()["has_admin"] is True
+        # 2. When ADMIN_SETUP_TOKEN is configured, missing or invalid token must fail
+        settings.ADMIN_SETUP_TOKEN = "server-bootstrap-secret-9988"
+        status_before = client.get("/api/v1/auth/system-status")
+        assert status_before.status_code == 200
+        assert status_before.json() == {"has_admin": False, "setup_enabled": True}
+        assert "server-bootstrap-secret" not in status_before.text
 
-    second_resp = client.post(
-        "/api/v1/auth/setup-admin",
-        json={
-            "full_name": "Second Operator",
-            "email": "second@pharmiq.in",
-            "mobile_number": "+919900002222",
-            "password": "StrongAdminPassword@123",
-        },
-    )
-    assert second_resp.status_code == 403
-    assert second_resp.json()["error"]["code"] == "ADMIN_ALREADY_INITIALIZED"
+        bad_token_resp = client.post(
+            "/api/v1/auth/setup-admin",
+            headers={"X-Admin-Setup-Token": "wrong-token"},
+            json={
+                "full_name": "Primary Operator",
+                "email": "operator@pharmiq.in",
+                "mobile_number": "+919900001111",
+                "password": "StrongAdminPassword@123",
+            },
+        )
+        assert bad_token_resp.status_code == 403
+        assert bad_token_resp.json()["error"]["code"] == "INVALID_ADMIN_SETUP_TOKEN"
+
+        # 3. Valid X-Admin-Setup-Token succeeds once and never leaks token
+        create_resp = client.post(
+            "/api/v1/auth/setup-admin",
+            headers={"X-Admin-Setup-Token": "server-bootstrap-secret-9988"},
+            json={
+                "full_name": "Primary Operator",
+                "email": "operator@pharmiq.in",
+                "mobile_number": "+919900001111",
+                "password": "StrongAdminPassword@123",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        assert create_resp.json()["user"]["role"] == "ADMIN"
+        assert "server-bootstrap-secret" not in create_resp.text
+
+        status_after = client.get("/api/v1/auth/system-status")
+        assert status_after.json() == {"has_admin": True, "setup_enabled": False}
+
+        # 4. Endpoint remains permanently locked even if the valid token is supplied again
+        second_resp = client.post(
+            "/api/v1/auth/setup-admin",
+            headers={"X-Admin-Setup-Token": "server-bootstrap-secret-9988"},
+            json={
+                "full_name": "Second Operator",
+                "email": "second@pharmiq.in",
+                "mobile_number": "+919900002222",
+                "password": "StrongAdminPassword@123",
+            },
+        )
+        assert second_resp.status_code == 403
+        assert second_resp.json()["error"]["code"] == "ADMIN_ALREADY_INITIALIZED"
+    finally:
+        settings.ADMIN_SETUP_TOKEN = orig_token
 
 
 def test_current_location_geocode_route_and_optional_discovery(client):

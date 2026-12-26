@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = "dev-only-pharmiq-jwt-secret-change-in-production-32bytes"
     JWT_REFRESH_SECRET_KEY: str = "dev-only-pharmiq-refresh-secret-change-in-prod-32bytes"
     FILE_SIGNING_SECRET: str = "dev-only-pharmiq-file-signing-secret-change-prod"
+    ADMIN_SETUP_TOKEN: str = ""
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 14

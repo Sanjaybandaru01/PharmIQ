@@ -1,9 +1,10 @@
 """Authentication endpoints: register, login, refresh, logout, OTP, password reset."""
 
 from datetime import datetime, timedelta, timezone
+import hmac
 import secrets
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 import jwt
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
@@ -367,18 +368,25 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
 @router.get("/system-status")
 def system_status(db: Session = Depends(get_db)):
     """Report whether an initial platform administrator has been configured."""
+    settings = get_settings()
     admin_exists = (
         db.query(User.id)
         .filter(User.role == UserRole.ADMIN, User.deleted_at.is_(None))
         .first()
         is not None
     )
-    return {"has_admin": admin_exists}
+    setup_enabled = (not admin_exists) and bool((settings.ADMIN_SETUP_TOKEN or "").strip())
+    return {"has_admin": admin_exists, "setup_enabled": setup_enabled}
 
 
 @router.post("/setup-admin", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-def setup_initial_admin(payload: AdminSetupRequest, request: Request, db: Session = Depends(get_db)):
-    """One-time setup to create the initial platform Admin when zero Admins exist."""
+def setup_initial_admin(
+    payload: AdminSetupRequest,
+    request: Request,
+    x_admin_setup_token: str | None = Header(default=None, alias="X-Admin-Setup-Token"),
+    db: Session = Depends(get_db),
+):
+    """One-time setup to create the initial platform Admin using server-side ADMIN_SETUP_TOKEN."""
     existing_admin = (
         db.query(User.id)
         .filter(User.role == UserRole.ADMIN, User.deleted_at.is_(None))
@@ -389,7 +397,38 @@ def setup_initial_admin(payload: AdminSetupRequest, request: Request, db: Sessio
             status_code=status.HTTP_403_FORBIDDEN,
             detail={
                 "code": "ADMIN_ALREADY_INITIALIZED",
-                "message": "Initial administrator is already configured.",
+                "message": "Initial administrator is already configured. Setup endpoint permanently disabled.",
+            },
+        )
+
+    settings = get_settings()
+    configured_token = (settings.ADMIN_SETUP_TOKEN or "").strip()
+    if not configured_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ADMIN_SETUP_DISABLED",
+                "message": "Initial administrator setup is disabled until ADMIN_SETUP_TOKEN is configured on the server.",
+            },
+        )
+
+    provided_token = (x_admin_setup_token or "").strip()
+    if not provided_token or not hmac.compare_digest(provided_token, configured_token):
+        record_audit_log(
+            db,
+            action="INITIAL_ADMIN_SETUP_DENIED",
+            resource_type="User",
+            resource_id=None,
+            actor=None,
+            ip_address=get_client_ip(request),
+            details={"reason": "Invalid or missing X-Admin-Setup-Token"},
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "INVALID_ADMIN_SETUP_TOKEN",
+                "message": "Invalid or missing Admin setup token.",
             },
         )
 

@@ -20,6 +20,8 @@ export default function LoginPage() {
 
   // First-run Admin initialization check (hidden permanently once an Admin exists)
   const [hasAdmin, setHasAdmin] = useState<boolean>(true);
+  const [setupEnabled, setSetupEnabled] = useState<boolean>(false);
+  const [setupToken, setSetupToken] = useState("");
   const [adminForm, setAdminForm] = useState({
     full_name: "",
     email: "",
@@ -37,9 +39,15 @@ export default function LoginPage() {
   const [otpPreview, setOtpPreview] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch<{ has_admin: boolean }>("/auth/system-status", { skipAuth: true })
-      .then((res) => setHasAdmin(Boolean(res.has_admin)))
-      .catch(() => setHasAdmin(true));
+    apiFetch<{ has_admin: boolean; setup_enabled?: boolean }>("/auth/system-status", { skipAuth: true })
+      .then((res) => {
+        setHasAdmin(Boolean(res.has_admin));
+        setSetupEnabled(Boolean(res.setup_enabled));
+      })
+      .catch(() => {
+        setHasAdmin(true);
+        setSetupEnabled(false);
+      });
   }, []);
 
   const routeByRole = (role: string) => {
@@ -74,10 +82,15 @@ export default function LoginPage() {
       }>("/auth/setup-admin", {
         method: "POST",
         skipAuth: true,
+        headers: {
+          "X-Admin-Setup-Token": setupToken,
+        },
         body: JSON.stringify(adminForm),
       });
+      setSetupToken("");
       setSessionFromTokenResponse(data);
       setHasAdmin(true);
+      setSetupEnabled(false);
       showToast("Administrator Configured", "Welcome to the PHARMIQ Admin Control Centre.", "success");
       router.push("/admin/dashboard");
     } catch (err) {
@@ -249,9 +262,21 @@ export default function LoginPage() {
               </h2>
             </div>
             <p className="text-xs text-[#70817E]">
-              No administrator account exists yet. Create the primary Admin account to verify pharmacy registrations and manage the medicine catalogue.
+              {setupEnabled
+                ? "No administrator account exists yet. Enter the server-side ADMIN_SETUP_TOKEN and primary Admin details below."
+                : "Initial administrator setup is locked until ADMIN_SETUP_TOKEN is configured in backend environment settings."}
             </p>
+            {setupEnabled && (
             <form onSubmit={handleAdminBootstrap} className="space-y-3 text-xs">
+              <input
+                type="password"
+                required
+                autoComplete="off"
+                value={setupToken}
+                onChange={(e) => setSetupToken(e.target.value)}
+                placeholder="Server Admin Setup Token"
+                className="w-full rounded-xl border border-[#123D46]/15 bg-white px-3.5 py-2"
+              />
               <input
                 type="text"
                 required
@@ -293,6 +318,7 @@ export default function LoginPage() {
                 {creatingAdmin ? "Configuring Admin..." : "Initialize Admin Account"}
               </button>
             </form>
+            )}
           </>
         ) : (
           <>
