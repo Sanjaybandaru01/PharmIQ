@@ -184,44 +184,150 @@ def test_complete_3_step_rx_upload_verify_confirm_and_csv_availability(client):
     assert far_avail.json()["total_pharmacies"] == 0
 
 
-def test_real_png_prescription_image_upload_via_windows_ocr(client):
-    """Render an actual prescription PNG image in memory, upload it, and verify OCR handles it cleanly."""
+def test_tesseract_clear_blurry_pdf_and_fallback_ocr_scenarios(client, monkeypatch):
+    """Test clear image, blurry image, multi-medicine, scanned PDF via PyMuPDF, invalid file, and OCR failure fallback."""
+    import httpx
+    import pymupdf
+    import pytesseract
+    from app.core.config import get_settings
+
     patient_hdrs = auth_header(client, "patient@pharmiq.demo", "Patient@123")
-    img = Image.new("RGB", (1400, 700), color="white")
-    draw = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.truetype("arial.ttf", 36)
-    except Exception:
-        font = ImageFont.load_default()
 
-    lines = [
-        "City Care Hospital",
-        "Dr. Meera Iyer MBBS",
-        "Patient: Test Patient Age: 30",
-        "Tab Paracetamol 650 mg - 10 tabs",
-        "Tab Cetirizine 10 mg - 10 tabs",
-    ]
-    y = 40
-    for ln in lines:
-        draw.text((60, y), ln, fill="black", font=font)
-        y += 90
+    # Helper to create real prescription PNGs (clear or Gaussian-blurred)
+    def _make_rx_png(blur: bool = False) -> bytes:
+        from PIL import ImageFilter
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
+        img = Image.new("RGB", (1400, 700), color="white")
+        draw = ImageDraw.Draw(img)
+        try:
+            font = ImageFont.truetype("arial.ttf", 36)
+        except Exception:
+            font = ImageFont.load_default()
+        y = 40
+        for ln in (
+            "City Care Hospital",
+            "Dr. Meera Iyer MBBS",
+            "Patient: Test Patient Age: 30",
+            "Tab Dolo 650 - 10 tabs",
+            "Cap Pantoprazole 40 mg Enteric Coated - 15 caps",
+        ):
+            draw.text((60, y), ln, fill="black", font=font)
+            y += 90
+        if blur:
+            img = img.filter(ImageFilter.GaussianBlur(radius=6))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
 
-    resp = client.post(
+    def _build_tess_dict(lines_with_conf):
+        out = {"text": [], "conf": [], "block_num": [], "par_num": [], "line_num": []}
+        for idx, (text_ln, conf_pct) in enumerate(lines_with_conf, start=1):
+            for word in text_ln.split():
+                out["text"].append(word)
+                out["conf"].append(conf_pct)
+                out["block_num"].append(1)
+                out["par_num"].append(1)
+                out["line_num"].append(idx)
+        return out
+
+    monkeypatch.setattr("app.ai.ocr_service._find_tesseract_cmd", lambda _cmd="": "tesseract")
+    monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.3.0")
+
+    # 1. Clear multi-medicine image (including brand Dolo 650 -> matched to Paracetamol)
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_data",
+        lambda *args, **kwargs: _build_tess_dict([
+            ("City Care Hospital", 94),
+            ("Dr. Meera Iyer MBBS", 92),
+            ("Tab Dolo 650 - 10 tabs", 91),
+            ("Cap Pantoprazole 40 mg Enteric Coated - 15 caps", 89),
+        ]),
+    )
+    clear_res = client.post(
         "/api/v1/prescriptions/upload",
         headers=patient_hdrs,
-        files={"file": ("sample_rx.png", buf.read(), "image/png")},
+        files={"file": ("clear_rx.png", _make_rx_png(blur=False), "image/png")},
     )
-    assert resp.status_code == 201, resp.text
-    rx = resp.json()
-    assert rx["prescriber_name"] is None
-    assert rx["prescribed_date"] is None
-    assert len(rx["items"]) >= 1
-    # Verify non-medicine lines never leak into extracted items
-    for item in rx["items"]:
-        assert "Hospital" not in item["extracted_name"]
-        assert "Meera Iyer" not in item["extracted_name"]
-        assert "Age:" not in item["extracted_name"]
+    assert clear_res.status_code == 201, clear_res.text
+    clear_body = clear_res.json()
+    assert clear_body["ai_job"]["provider_name"] == "tesseract_ocr"
+    assert len(clear_body["items"]) == 2
+    assert clear_body["items"][0]["brand_name"] == "Dolo 650"
+    assert clear_body["items"][0]["active_ingredient"] == "Paracetamol"
+    assert clear_body["items"][0]["strength"] == "650 mg"
+    assert clear_body["items"][0]["quantity"] == 10
+    assert clear_body["items"][0]["matched_medicine_id"] is not None
+    assert clear_body["items"][1]["active_ingredient"] == "Pantoprazole"
+    assert clear_body["items"][1]["matched_medicine_id"] is not None
+
+    # 2. Blurry image -> low sharpness triggers Needs verification (LOW_CONFIDENCE)
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_data",
+        lambda *args, **kwargs: _build_tess_dict([("Tab Atorvastatin 10 mg - 10 tabs", 52)]),
+    )
+    blur_res = client.post(
+        "/api/v1/prescriptions/upload",
+        headers=patient_hdrs,
+        files={"file": ("blurry_rx.jpg", _make_rx_png(blur=True), "image/jpeg")},
+    )
+    assert blur_res.status_code == 201
+    blur_body = blur_res.json()
+    assert blur_body["status"] == "REVIEW_REQUIRED"
+    assert blur_body["items"][0]["review_status"] == "LOW_CONFIDENCE"
+    assert blur_body["items"][0]["ocr_confidence"] < 0.72
+
+    # 3. Scanned image-only PDF converted via PyMuPDF + Tesseract OCR
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page(width=612, height=792)
+    page.insert_image(pymupdf.Rect(30, 30, 580, 350), stream=_make_rx_png(blur=False))
+    scanned_pdf = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_data",
+        lambda *args, **kwargs: _build_tess_dict([("Tab Telmisartan 40 mg - 15 tabs", 90)]),
+    )
+    pdf_res = client.post(
+        "/api/v1/prescriptions/upload",
+        headers=patient_hdrs,
+        files={"file": ("scanned_rx.pdf", scanned_pdf, "application/pdf")},
+    )
+    assert pdf_res.status_code == 201, pdf_res.text
+    pdf_body = pdf_res.json()
+    assert [it["extracted_name"] for it in pdf_body["items"]] == ["Telmisartan"]
+    assert pdf_body["items"][0]["matched_medicine_id"] is not None
+
+    # 4. Invalid file extension rejected cleanly
+    bad_ext = client.post(
+        "/api/v1/prescriptions/upload",
+        headers=patient_hdrs,
+        files={"file": ("bad.exe", b"MZ-invalid", "application/octet-stream")},
+    )
+    assert bad_ext.status_code == 400
+
+    # 5. OCR failure fallback when remote Tesseract service is down -> FAILED job, zero fabricated items
+    monkeypatch.setenv("OCR_SERVICE_URL", "https://pharmiq-ocr.example.vercel.app")
+    monkeypatch.setenv("OCR_SERVICE_TOKEN", "test-secret")
+    get_settings.cache_clear()
+    try:
+        def _fail_post(*args, **kwargs):
+            raise httpx.ConnectError("connection refused")
+
+        monkeypatch.setattr(httpx.Client, "post", _fail_post)
+        fail_res = client.post(
+            "/api/v1/prescriptions/upload",
+            headers=patient_hdrs,
+            files={"file": ("rx_fail.png", _make_rx_png(blur=False), "image/png")},
+        )
+        assert fail_res.status_code == 201
+        fail_body = fail_res.json()
+        assert fail_body["status"] == "FAILED"
+        assert fail_body["ai_job"]["status"] == "FAILED"
+        assert fail_body["items"] == []
+    finally:
+        monkeypatch.delenv("OCR_SERVICE_URL", raising=False)
+        monkeypatch.delenv("OCR_SERVICE_TOKEN", raising=False)
+        get_settings.cache_clear()

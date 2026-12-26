@@ -54,8 +54,8 @@ const MOCK_UPLOADED_RX = {
   status: "REVIEW_REQUIRED",
   created_at: "2026-12-23T08:00:00Z",
   ai_job: {
-    provider_name: "local_document_ocr",
-    model_version: "pypdf+winocr-1.0",
+    provider_name: "tesseract_ocr",
+    model_version: "tesseract-ocr-5-eng",
     status: "REVIEW_REQUIRED",
     requires_professional_review: true,
     processing_ms: 42,
@@ -200,10 +200,12 @@ describe("PHARMIQ 3-Step Prescription Upload, Verify, and Availability Workflow"
     });
     fireEvent.click(screen.getByText("Extract Medicines"));
 
-    // Step 2: Verify Your Medicines screen appears
+    // Step 2: Verify Your Medicines screen appears with Tesseract OCR active
     await waitFor(() => {
       expect(screen.getByTestId("step-2-verify")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("active-ocr-provider")).toHaveTextContent(/Tesseract OCR/i);
+    expect(screen.queryByText(/DOCUMENT_INTELLIGENCE|Azure/i)).not.toBeInTheDocument();
     expect(screen.getByText("Verify Your Medicines")).toBeInTheDocument();
     expect(screen.getByText("Needs verification")).toBeInTheDocument();
     expect(screen.getByText("Re-upload Prescription")).toBeInTheDocument();
@@ -230,5 +232,45 @@ describe("PHARMIQ 3-Step Prescription Upload, Verify, and Availability Workflow"
 
     // No reservation/booking buttons
     expect(screen.queryByText(/reserve/i)).not.toBeInTheDocument();
+  });
+
+  it("shows OCR failure error and manual medicine entry fallback without blocking the user", async () => {
+    apiFetchMock.mockImplementation(async (url: string, opts?: RequestInit) => {
+      if (url === "/prescriptions") return { items: [] };
+      if (url === "/prescriptions/upload" && opts?.method === "POST") {
+        return {
+          ...MOCK_UPLOADED_RX,
+          id: "rx-failed-1",
+          status: "FAILED",
+          ai_job: {
+            provider_name: "tesseract_ocr",
+            model_version: "tesseract-eng",
+            status: "FAILED",
+            requires_professional_review: true,
+            processing_ms: 15,
+            error_message: "Tesseract OCR service failed (HTTP 503). Please retry or enter medicines manually.",
+            notice: null,
+          },
+          items: [],
+        };
+      }
+      return {};
+    });
+
+    const { container } = render(<PrescriptionWorkflowPage />);
+    await waitFor(() => expect(screen.getByTestId("step-1-upload")).toBeInTheDocument());
+
+    const fileInput = container.querySelector('input[accept*="application/pdf"]') as HTMLInputElement;
+    fireEvent.change(fileInput, {
+      target: { files: [new File(["bad-ocr"], "blurry.png", { type: "image/png" })] },
+    });
+    fireEvent.click(screen.getByText("Extract Medicines"));
+
+    expect(await screen.findByText(/Tesseract OCR service failed/i)).toBeInTheDocument();
+    const manualBtn = screen.getByRole("button", { name: /Enter Medicines Manually Instead/i });
+    fireEvent.click(manualBtn);
+
+    expect(await screen.findByTestId("step-2-verify")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/Needs verification/i)).toBeInTheDocument();
   });
 });

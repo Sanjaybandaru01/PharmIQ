@@ -121,6 +121,7 @@ export default function PrescriptionWorkflowPage() {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [failedRx, setFailedRx] = useState<PrescriptionRecord | null>(null);
   const [history, setHistory] = useState<PrescriptionRecord[]>([]);
 
   const [cameraModalOpen, setCameraModalOpen] = useState(false);
@@ -250,6 +251,7 @@ export default function PrescriptionWorkflowPage() {
 
   const handleFileSelect = (file: File) => {
     setUploadError(null);
+    setFailedRx(null);
     const allowed = [".jpg", ".jpeg", ".png", ".webp", ".pdf"];
     const lower = file.name.toLowerCase();
     if (!allowed.some((ext) => lower.endsWith(ext))) {
@@ -272,6 +274,7 @@ export default function PrescriptionWorkflowPage() {
     if (!selectedFile) return;
     setUploading(true);
     setUploadError(null);
+    setFailedRx(null);
     try {
       const formData = new FormData();
       formData.append("file", selectedFile);
@@ -281,8 +284,9 @@ export default function PrescriptionWorkflowPage() {
       });
 
       if (created.ai_job?.status === "FAILED") {
-        const errMsg = created.ai_job.error_message || "OCR could not process the uploaded file.";
+        const errMsg = created.ai_job.error_message || "Tesseract OCR could not process the uploaded file.";
         setUploadError(errMsg);
+        setFailedRx(created);
         showToast("OCR failed", errMsg, "error");
         return;
       }
@@ -325,6 +329,7 @@ export default function PrescriptionWorkflowPage() {
     setSelectedFile(null);
     setPreviewUrl(null);
     setUploadError(null);
+    setFailedRx(null);
     setActiveRx(null);
     setEditableItems([]);
     setDeletedItemIds([]);
@@ -491,9 +496,17 @@ export default function PrescriptionWorkflowPage() {
           <h1 className="font-heading text-2xl sm:text-3xl font-extrabold text-[#123D46]">
             Prescription Medicine Finder
           </h1>
-          <p className="text-sm text-[#70817E] mt-1">
-            Upload your prescription, verify extracted medicines, and check live nearby pharmacy availability.
-          </p>
+          <div className="flex flex-wrap items-center gap-2 mt-1">
+            <p className="text-sm text-[#70817E]">
+              Upload your prescription, verify extracted medicines, and check live nearby pharmacy availability.
+            </p>
+            <span
+              data-testid="active-ocr-provider"
+              className="inline-flex items-center rounded-full bg-[#EAF7F2] border border-[#159B75]/25 px-2.5 py-0.5 text-[11px] font-bold text-[#159B75]"
+            >
+              Active OCR: Tesseract OCR
+            </span>
+          </div>
         </div>
 
         <ol className="flex items-center gap-2 text-xs font-semibold" aria-label="Workflow steps">
@@ -590,8 +603,23 @@ export default function PrescriptionWorkflowPage() {
               </div>
 
               {uploadError && (
-                <div className="mt-4 rounded-xl border border-[#D9534F]/40 bg-[#FDF3F2] px-4 py-3 text-xs font-medium text-[#D9534F] text-left">
-                  {uploadError}
+                <div className="mt-4 rounded-xl border border-[#D9534F]/40 bg-[#FDF3F2] px-4 py-3 text-xs font-medium text-[#D9534F] text-left space-y-2.5">
+                  <p>{uploadError}</p>
+                  {failedRx && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveRx(failedRx);
+                        setEditableItems([]);
+                        setDeletedItemIds([]);
+                        setStep(2);
+                        handleAddMedicine();
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-white border border-[#123D46]/15 px-3 py-1.5 text-[11px] font-bold text-[#123D46] hover:border-[#159B75]"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[#159B75]" /> Enter Medicines Manually Instead
+                    </button>
+                  )}
                 </div>
               )}
 
@@ -736,7 +764,8 @@ export default function PrescriptionWorkflowPage() {
             </span>
           </div>
 
-          {activeRx.ai_job?.notice && (
+          {activeRx.ai_job?.notice &&
+            !/document_intelligence|azure/i.test(activeRx.ai_job.notice) && (
             <div className="rounded-xl bg-[#FEF6E7] border border-[#E6A23C]/40 p-3.5 text-xs text-[#B87A14] font-medium">
               {activeRx.ai_job.notice}
             </div>

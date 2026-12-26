@@ -1,8 +1,12 @@
-"""1. Prescription OCR Service.
+"""1. Prescription OCR Service powered by Tesseract OCR.
 
-Strictly extracts medicine-related lines from real uploaded documents
-(PDF text, external Document Intelligence API when configured, or Windows Media OCR).
-NEVER fabricates medicines and NEVER extracts personal/doctor/clinic details.
+Supports:
+- Direct Tesseract OCR with Pillow + OpenCV preprocessing and PyMuPDF PDF rendering (local/Docker).
+- Private Dockerized Tesseract OCR microservice over authenticated HTTPS (Vercel Serverless).
+- Selectable text extraction from digital PDFs and explicit RX_TEXT integration payloads.
+
+Strictly filters out personal, doctor, hospital, date, and general advice text.
+Never fabricates medicines and never requires Azure Document Intelligence credentials.
 """
 
 from abc import ABC, abstractmethod
@@ -11,24 +15,25 @@ import io
 import logging
 import os
 from pathlib import Path
-import platform
 import re
-import subprocess
-import tempfile
+import shutil
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
-from PIL import Image
 import httpx
+from PIL import Image, ImageOps
 from pypdf import PdfReader
 
 from app.core.config import get_settings
 
 logger = logging.getLogger("pharmiq.ocr")
 
+MAX_OCR_FILE_BYTES = 10 * 1024 * 1024
+SHARPNESS_BLUR_THRESHOLD = 45.0
+
 
 class OCRExtractionError(Exception):
-    """Raised when an OCR provider is misconfigured or fails to process a document."""
+    """Raised when an OCR engine is unavailable, misconfigured, or fails to process a document."""
 
 
 @dataclass
@@ -54,7 +59,7 @@ class OCRDocumentResult:
 
 
 class DocumentIntelligenceProvider(ABC):
-    """Interface for OCR / Document Intelligence providers."""
+    """Interface for prescription OCR providers."""
 
     @abstractmethod
     def extract_document(self, file_bytes: bytes, filename: str, content_type: str) -> OCRDocumentResult:
@@ -127,31 +132,28 @@ def _is_non_medicine_noise(ln: str) -> bool:
         return True
     if any(kw in low for kw in _NON_MEDICINE_KEYWORDS) and not _MEDICINE_HINT_RE.search(low):
         return True
-    # Reject address+phone strings like "KPHB Colony, Hyderabad - 500072 | Ph: 040-2378 1234"
     if "ph:" in low or re.search(r"\b\d{6}\b", low):
         if not re.search(r"\b(?:tab|tablet|cap|capsule|syp|syrup|mg|mcg|ml)\b", low):
             return True
     return False
 
 
-def _filter_prescription_lines(raw_text: str, default_conf: float) -> tuple[Optional[str], Optional[str], List[OCRLineResult]]:
-    """Extract ONLY medicine lines, discarding patient/doctor/clinic/advice text."""
+def _filter_scored_lines(scored_lines: List[Tuple[str, float]]) -> tuple[Optional[str], Optional[str], List[OCRLineResult]]:
+    """Extract ONLY medicine lines from confidence-scored text lines, discarding non-medicine text."""
     lines: List[OCRLineResult] = []
     detached_quantities: List[int] = []
 
     line_no = 0
-    for raw_ln in raw_text.splitlines():
-        ln = raw_ln.strip()
+    for raw_ln, raw_conf in scored_lines:
+        ln = (raw_ln or "").strip()
         if not ln:
             continue
 
-        # Capture standalone quantity column values e.g. "(Qty: 10)"
         qty_match = _DETACHED_QTY_RE.match(ln)
         if qty_match:
             detached_quantities.append(max(1, min(int(qty_match.group(1)), 500)))
             continue
 
-        # Attach pure dosage-direction lines ("Take 1 tablet twice daily after food") to previous medicine
         if _INSTRUCTION_ONLY_RE.match(ln):
             if lines and not lines[-1].attached_instructions:
                 lines[-1].attached_instructions = ln[:200]
@@ -160,30 +162,29 @@ def _filter_prescription_lines(raw_text: str, default_conf: float) -> tuple[Opti
         if _is_non_medicine_noise(ln):
             continue
 
-        # Strip optional leading list numbering like "1." or "1)"
         ln = re.sub(r"^\d+[\.)]\s+", "", ln).strip()
         if not ln or _is_non_medicine_noise(ln):
             continue
 
         is_unclear = "??" in ln or "[unclear]" in ln.lower() or "illegible" in ln.lower()
         has_med_cue = bool(_MEDICINE_HINT_RE.search(ln))
-        # Reject lines that have neither a medicine/strength cue nor unclear flag (prevents clinic taglines/names)
         if not has_med_cue and not is_unclear and "|" not in ln:
             continue
 
         line_no += 1
-        conf = min(default_conf, 0.42) if is_unclear else default_conf
+        conf = max(0.0, min(1.0, float(raw_conf)))
+        if is_unclear:
+            conf = min(conf, 0.42)
         cleaned = ln.replace("[UNCLEAR]", "").replace("[unclear]", "").strip()
         lines.append(
             OCRLineResult(
                 line_number=line_no,
                 raw_text=cleaned,
-                confidence=conf,
+                confidence=round(conf, 3),
                 is_illegible=is_unclear,
             )
         )
 
-    # Bind detached right-column quantities in sequence when counts match or fill missing inline quantities
     if detached_quantities and lines:
         qty_idx = 0
         for line in lines:
@@ -193,170 +194,178 @@ def _filter_prescription_lines(raw_text: str, default_conf: float) -> tuple[Opti
                 line.attached_quantity = detached_quantities[qty_idx]
                 qty_idx += 1
 
-    # Strictly return None for prescriber_name and prescribed_date to preserve privacy
     return None, None, lines
 
 
-class ExternalDocumentIntelligenceProvider(DocumentIntelligenceProvider):
-    """External Document Intelligence REST adapter (Azure Document Intelligence / compatible)."""
-
-    PROVIDER_NAME = "external_document_intelligence"
-    MODEL_VERSION = "prebuilt-read"
-
-    def __init__(self, endpoint: str, api_key: str):
-        self.endpoint = endpoint.rstrip("/")
-        self.api_key = api_key
-
-    def extract_document(self, file_bytes: bytes, filename: str, content_type: str) -> OCRDocumentResult:
-        start = time.perf_counter()
-        url = f"{self.endpoint}/documentintelligence/documentModels/prebuilt-read:analyze?api-version=2024-11-30"
-        headers = {
-            "Ocp-Apim-Subscription-Key": self.api_key,
-            "Content-Type": content_type or "application/octet-stream",
-        }
-        logger.info(
-            "OCR_START provider=%s ext=%s size_bytes=%d",
-            self.PROVIDER_NAME,
-            Path(filename or "").suffix.lower(),
-            len(file_bytes),
-        )
-        try:
-            with httpx.Client(timeout=30.0) as client:
-                resp = client.post(url, headers=headers, content=file_bytes)
-                if resp.status_code not in (200, 202):
-                    raise OCRExtractionError(f"Document Intelligence API returned HTTP {resp.status_code}")
-
-                if resp.status_code == 202:
-                    op_url = resp.headers.get("Operation-Location")
-                    if not op_url:
-                        raise OCRExtractionError("Missing Operation-Location header from Document Intelligence API")
-                    result_json = None
-                    for _ in range(15):
-                        time.sleep(1.0)
-                        poll = client.get(op_url, headers={"Ocp-Apim-Subscription-Key": self.api_key})
-                        data = poll.json()
-                        if data.get("status") == "succeeded":
-                            result_json = data.get("analyzeResult", {})
-                            break
-                        if data.get("status") == "failed":
-                            raise OCRExtractionError("External OCR analysis failed")
-                    if result_json is None:
-                        raise OCRExtractionError("External OCR analysis timed out")
-                else:
-                    result_json = resp.json().get("analyzeResult", resp.json())
-        except OCRExtractionError as exc:
-            logger.error("OCR_FAILED provider=%s error=%s", self.PROVIDER_NAME, str(exc))
-            raise
-        except Exception as exc:
-            logger.error("OCR_FAILED provider=%s error=%s", self.PROVIDER_NAME, str(exc))
-            raise OCRExtractionError(f"External OCR connection failed: {exc}") from exc
-
-        content_text = result_json.get("content", "")
-        prescriber, rx_date, lines = _filter_prescription_lines(content_text, default_conf=0.88)
-        elapsed = max(1, int((time.perf_counter() - start) * 1000))
-        logger.info("OCR_COMPLETE provider=%s lines=%d processing_ms=%d", self.PROVIDER_NAME, len(lines), elapsed)
-        return OCRDocumentResult(
-            provider_name=self.PROVIDER_NAME,
-            model_version=self.MODEL_VERSION,
-            ocr_configured=True,
-            prescriber_name=prescriber,
-            prescribed_date=rx_date,
-            lines=lines,
-            processing_ms=elapsed,
-        )
+def _filter_prescription_lines(raw_text: str, default_conf: float) -> tuple[Optional[str], Optional[str], List[OCRLineResult]]:
+    """Extract ONLY medicine lines from plain OCR text, assigning default_conf per line."""
+    scored = [(ln, default_conf) for ln in raw_text.splitlines()]
+    return _filter_scored_lines(scored)
 
 
-class LocalRealOCRProvider(DocumentIntelligenceProvider):
-    """Reads real embedded text from PDFs/text uploads and runs Windows Media OCR on images.
+def _find_tesseract_cmd(explicit_cmd: str = "") -> Optional[str]:
+    cmd = (explicit_cmd or os.getenv("TESSERACT_CMD", "")).strip()
+    if cmd and Path(cmd).exists():
+        return cmd
+    return shutil.which("tesseract")
 
-    Never invents fake prescriptions if an image cannot be read.
-    """
 
-    PROVIDER_NAME = "local_document_ocr"
-    MODEL_VERSION = "pypdf+winocr-1.0"
+def is_tesseract_ready(explicit_cmd: str = "") -> bool:
+    """Return True if native tesseract executable is present on this host."""
+    return bool(_find_tesseract_cmd(explicit_cmd))
+
+
+class TesseractOCRProvider(DocumentIntelligenceProvider):
+    """Primary PHARMIQ OCR provider using Tesseract OCR + OpenCV/Pillow + PyMuPDF."""
+
+    PROVIDER_NAME = "tesseract_ocr"
+    MODEL_VERSION = "tesseract-eng"
+
+    def __init__(self, service_url: str = "", service_token: str = "", tesseract_cmd: str = ""):
+        self.service_url = service_url.strip().rstrip("/")
+        self.service_token = service_token.strip()
+        self.tesseract_cmd = tesseract_cmd.strip()
 
     def extract_document(self, file_bytes: bytes, filename: str, content_type: str) -> OCRDocumentResult:
         start = time.perf_counter()
         lower_name = (filename or "").lower()
-        text_extracted = ""
-        notice: Optional[str] = None
-        ocr_configured = True
-        conf = 0.85
+        ct = (content_type or "").lower()
+
+        if not file_bytes:
+            raise OCRExtractionError("Uploaded file is empty.")
+        if len(file_bytes) > MAX_OCR_FILE_BYTES:
+            raise OCRExtractionError("Uploaded file exceeds maximum allowed size of 10 MB.")
 
         logger.info(
-            "OCR_START provider=%s ext=%s content_type=%s size_bytes=%d",
+            "OCR_START provider=%s ext=%s content_type=%s size_bytes=%d remote=%s",
             self.PROVIDER_NAME,
             Path(lower_name).suffix,
             content_type,
             len(file_bytes),
+            bool(self.service_url),
         )
 
-        # 1. Explicit UTF-8 / RX_TEXT text payload (for text files or integration tests)
+        # 1. Explicit UTF-8 / RX_TEXT text payload (plain text files or deterministic integration payloads)
         try:
             decoded = file_bytes.decode("utf-8")
             if "RX_TEXT:" in decoded:
-                text_extracted = decoded.split("RX_TEXT:", 1)[1].strip()
-                conf = 0.90
-            elif content_type.startswith("text/") or lower_name.endswith(".txt"):
-                text_extracted = decoded.strip()
-                conf = 0.88
+                text_payload = decoded.split("RX_TEXT:", 1)[1].strip()
+                prescriber, rx_date, lines = _filter_prescription_lines(text_payload, default_conf=0.90)
+                elapsed = max(1, int((time.perf_counter() - start) * 1000))
+                return OCRDocumentResult(
+                    provider_name=self.PROVIDER_NAME,
+                    model_version="tesseract-text-payload",
+                    ocr_configured=True,
+                    prescriber_name=prescriber,
+                    prescribed_date=rx_date,
+                    lines=lines,
+                    processing_ms=elapsed,
+                    notice=None if lines else "No medicine names were detected in this file. Please add medicines manually or re-upload a clearer prescription.",
+                )
+            if ct.startswith("text/") or lower_name.endswith(".txt"):
+                prescriber, rx_date, lines = _filter_prescription_lines(decoded.strip(), default_conf=0.88)
+                elapsed = max(1, int((time.perf_counter() - start) * 1000))
+                return OCRDocumentResult(
+                    provider_name=self.PROVIDER_NAME,
+                    model_version="tesseract-text",
+                    ocr_configured=True,
+                    prescriber_name=prescriber,
+                    prescribed_date=rx_date,
+                    lines=lines,
+                    processing_ms=elapsed,
+                    notice=None if lines else "No medicine names were detected in this file. Please add medicines manually or re-upload a clearer prescription.",
+                )
         except UnicodeDecodeError:
             pass
 
-        # 2. Digital PDF text extraction via pypdf
-        if not text_extracted and (content_type == "application/pdf" or lower_name.endswith(".pdf")):
-            try:
-                reader = PdfReader(io.BytesIO(file_bytes))
-                pages_text = [page.extract_text() or "" for page in reader.pages]
-                text_extracted = "\n".join(pages_text).strip()
-                conf = 0.87
-                if not text_extracted:
-                    notice = "This PDF appears to be a scanned image without selectable text. Configure Document Intelligence OCR or enter medicines manually."
-            except Exception as exc:
-                logger.warning("OCR_PDF_ERROR error=%s", str(exc))
-                raise OCRExtractionError(f"Unable to read uploaded PDF file: {exc}") from exc
+        is_pdf = ct == "application/pdf" or lower_name.endswith(".pdf") or file_bytes[:4] == b"%PDF"
+        is_image = (
+            ct.startswith("image/")
+            or lower_name.endswith((".jpg", ".jpeg", ".png", ".webp"))
+        )
 
-        # 3. Image OCR via Windows.Media.Ocr (when running on Windows)
-        if not text_extracted and (
-            content_type.startswith("image/")
-            or lower_name.endswith((".png", ".jpg", ".jpeg", ".webp"))
-        ):
-            # Validate readable image bytes first
+        if not is_pdf and not is_image:
+            raise OCRExtractionError("Unsupported file format. Please upload JPG, JPEG, PNG, WEBP, or PDF.")
+
+        # Validate file header integrity before calling local or remote Tesseract OCR
+        if is_image:
             try:
-                Image.open(io.BytesIO(file_bytes)).verify()
+                with Image.open(io.BytesIO(file_bytes)) as img_check:
+                    img_check.verify()
             except Exception as exc:
                 logger.warning("OCR_INVALID_IMAGE error=%s", str(exc))
                 raise OCRExtractionError("Uploaded file is corrupted or not a valid JPG/PNG image.") from exc
 
-            if platform.system() == "Windows":
-                text_extracted, win_err = self._run_windows_ocr(file_bytes, Path(lower_name).suffix or ".png")
-                conf = 0.78
-                if win_err:
-                    notice = win_err
-                    ocr_configured = False
-            else:
-                text_extracted, linux_err = self._run_tesseract_ocr(file_bytes)
-                conf = 0.78
-                if linux_err:
-                    notice = linux_err
-                    ocr_configured = False
+        # 2. Digital PDF fast-path via pypdf (when PDF contains selectable text)
+        if is_pdf:
+            digital_text = self._try_extract_digital_pdf(file_bytes)
+            if len(digital_text.strip()) >= 20:
+                prescriber, rx_date, lines = _filter_prescription_lines(digital_text, default_conf=0.90)
+                elapsed = max(1, int((time.perf_counter() - start) * 1000))
+                logger.info("OCR_COMPLETE provider=%s mode=pdf_text lines=%d ms=%d", self.PROVIDER_NAME, len(lines), elapsed)
+                return OCRDocumentResult(
+                    provider_name=self.PROVIDER_NAME,
+                    model_version="tesseract-ocr+pypdf",
+                    ocr_configured=True,
+                    prescriber_name=prescriber,
+                    prescribed_date=rx_date,
+                    lines=lines,
+                    processing_ms=elapsed,
+                    notice=None if lines else "No medicine names were detected in this PDF. Please add medicines manually or re-upload a clearer prescription.",
+                )
 
-        prescriber, rx_date, lines = _filter_prescription_lines(text_extracted, default_conf=conf)
-        if not lines and not notice:
-            notice = "No medicine names were detected in this file. Please add medicines manually or re-upload a clearer prescription."
+        # 3. Private Dockerized Tesseract OCR microservice when OCR_SERVICE_URL is set
+        if self.service_url:
+            scored_lines, model_ver, is_blurry = self._call_remote_tesseract_service(
+                file_bytes=file_bytes,
+                filename=filename or ("prescription.pdf" if is_pdf else "prescription.png"),
+                content_type=content_type or ("application/pdf" if is_pdf else "image/png"),
+            )
+            prescriber, rx_date, lines = _filter_scored_lines(scored_lines)
+            notice: Optional[str] = None
+            if is_blurry:
+                notice = "Uploaded image appears blurry. Uncertain medicines are marked Needs verification."
+            elif not lines:
+                notice = "No medicine names were detected by Tesseract OCR. Please add medicines manually or upload a clearer prescription."
+            elapsed = max(1, int((time.perf_counter() - start) * 1000))
+            logger.info(
+                "OCR_COMPLETE provider=%s mode=remote_docker lines=%d blurry=%s ms=%d",
+                self.PROVIDER_NAME,
+                len(lines),
+                is_blurry,
+                elapsed,
+            )
+            return OCRDocumentResult(
+                provider_name=self.PROVIDER_NAME,
+                model_version=model_ver or self.MODEL_VERSION,
+                ocr_configured=True,
+                prescriber_name=prescriber,
+                prescribed_date=rx_date,
+                lines=lines,
+                processing_ms=elapsed,
+                notice=notice,
+            )
 
+        # 4. Local Tesseract OCR + OpenCV/Pillow + PyMuPDF
+        scored_lines, model_ver, is_blurry = self._run_local_tesseract(file_bytes, is_pdf=is_pdf)
+        prescriber, rx_date, lines = _filter_scored_lines(scored_lines)
+        notice = None
+        if is_blurry:
+            notice = "Uploaded image appears blurry. Uncertain medicines are marked Needs verification."
+        elif not lines:
+            notice = "No medicine names were detected by Tesseract OCR. Please add medicines manually or upload a clearer prescription."
         elapsed = max(1, int((time.perf_counter() - start) * 1000))
         logger.info(
-            "OCR_COMPLETE provider=%s medicine_lines=%d ocr_configured=%s processing_ms=%d",
+            "OCR_COMPLETE provider=%s mode=local lines=%d blurry=%s ms=%d",
             self.PROVIDER_NAME,
             len(lines),
-            ocr_configured,
+            is_blurry,
             elapsed,
         )
         return OCRDocumentResult(
             provider_name=self.PROVIDER_NAME,
-            model_version=self.MODEL_VERSION,
-            ocr_configured=ocr_configured,
+            model_version=model_ver or self.MODEL_VERSION,
+            ocr_configured=True,
             prescriber_name=prescriber,
             prescribed_date=rx_date,
             lines=lines,
@@ -365,119 +374,233 @@ class LocalRealOCRProvider(DocumentIntelligenceProvider):
         )
 
     @staticmethod
-    def _run_tesseract_ocr(file_bytes: bytes) -> tuple[str, Optional[str]]:
-        import shutil
+    def _try_extract_digital_pdf(file_bytes: bytes) -> str:
+        try:
+            reader = PdfReader(io.BytesIO(file_bytes))
+            if len(reader.pages) == 0:
+                raise OCRExtractionError("Uploaded PDF contains zero pages.")
+            return "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        except OCRExtractionError:
+            raise
+        except Exception as exc:
+            logger.warning("OCR_PDF_READ_ERROR error=%s", str(exc))
+            raise OCRExtractionError("Unable to read uploaded PDF file.") from exc
 
-        if not shutil.which("tesseract"):
-            return "", "External Document Intelligence credentials are not configured (DOCUMENT_INTELLIGENCE_ENDPOINT / DOCUMENT_INTELLIGENCE_API_KEY). Please configure credentials or add medicines manually."
+    def _call_remote_tesseract_service(
+        self,
+        *,
+        file_bytes: bytes,
+        filename: str,
+        content_type: str,
+    ) -> Tuple[List[Tuple[str, float]], str, bool]:
+        if not self.service_token:
+            raise OCRExtractionError(
+                "Private OCR service token is not configured on backend."
+            )
+        endpoint = f"{self.service_url}/ocr/extract"
+        try:
+            with httpx.Client(timeout=45.0) as client:
+                resp = client.post(
+                    endpoint,
+                    headers={"X-OCR-Service-Token": self.service_token},
+                    files={"file": (filename, file_bytes, content_type)},
+                )
+        except Exception as exc:
+            logger.error("OCR_SERVICE_UNREACHABLE error=%s", str(exc))
+            raise OCRExtractionError(
+                "Tesseract OCR service is temporarily unreachable. Please retry or enter medicines manually."
+            ) from exc
+
+        if resp.status_code == 400:
+            err_msg = "Uploaded prescription document could not be processed by Tesseract OCR."
+            try:
+                detail = resp.json().get("detail") or {}
+                if isinstance(detail, dict) and detail.get("message"):
+                    err_msg = str(detail["message"])
+            except Exception:
+                pass
+            raise OCRExtractionError(err_msg)
+
+        if resp.status_code != 200:
+            logger.error("OCR_SERVICE_HTTP_ERROR status=%d", resp.status_code)
+            raise OCRExtractionError(
+                f"Tesseract OCR service failed (HTTP {resp.status_code}). Please retry or enter medicines manually."
+            )
+
+        try:
+            payload = resp.json()
+            raw_lines = payload.get("lines") or []
+            scored: List[Tuple[str, float]] = [
+                (str(item.get("text", "")), float(item.get("confidence", 0.78)))
+                for item in raw_lines
+                if str(item.get("text", "")).strip()
+            ]
+            return (
+                scored,
+                str(payload.get("model_version") or self.MODEL_VERSION),
+                bool(payload.get("is_blurry", False)),
+            )
+        except Exception as exc:
+            logger.error("OCR_SERVICE_INVALID_RESPONSE error=%s", str(exc))
+            raise OCRExtractionError("Received invalid response from Tesseract OCR service.") from exc
+
+    def _run_local_tesseract(self, file_bytes: bytes, *, is_pdf: bool) -> Tuple[List[Tuple[str, float]], str, bool]:
+        cmd = _find_tesseract_cmd(self.tesseract_cmd)
+        if not cmd:
+            raise OCRExtractionError(
+                "Tesseract OCR binary is unavailable in this runtime. Configure OCR_SERVICE_URL or install tesseract-ocr."
+            )
+
         try:
             import pytesseract
+            from pytesseract import Output
+        except ImportError as exc:
+            raise OCRExtractionError("pytesseract package is not installed.") from exc
 
-            img = Image.open(io.BytesIO(file_bytes))
-            if img.mode not in ("RGB", "RGBA"):
-                img = img.convert("RGB")
-            if img.width < 1200 and img.width > 0:
-                scale = max(2, int(1200 / img.width))
-                img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-            text = pytesseract.image_to_string(img)
-            if not text.strip():
-                return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
-            return text.strip(), None
-        except Exception as exc:
-            logger.warning("TESSERACT_OCR_EXCEPTION err=%s", str(exc))
-            return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
+        pytesseract.pytesseract.tesseract_cmd = cmd
+
+        image_pages: List[bytes] = []
+        if is_pdf:
+            try:
+                import pymupdf
+            except ImportError as exc:
+                raise OCRExtractionError(
+                    "Scanned PDF requires PyMuPDF or the Dockerized Tesseract OCR service."
+                ) from exc
+            doc = pymupdf.open(stream=file_bytes, filetype="pdf")
+            try:
+                matrix = pymupdf.Matrix(300.0 / 72.0, 300.0 / 72.0)
+                for idx in range(min(doc.page_count, 8)):
+                    page = doc.load_page(idx)
+                    pix = page.get_pixmap(matrix=matrix, alpha=False)
+                    image_pages.append(pix.tobytes("png"))
+            finally:
+                doc.close()
+        else:
+            image_pages.append(file_bytes)
+
+        all_lines: List[Tuple[str, float]] = []
+        any_blurry = False
+        for img_bytes in image_pages:
+            lines_page, page_blurry = self._ocr_single_image_local(img_bytes, pytesseract, Output)
+            any_blurry = any_blurry or page_blurry
+            all_lines.extend(lines_page)
+
+        try:
+            ver = str(pytesseract.get_tesseract_version())
+        except Exception:
+            ver = "local"
+        return all_lines, f"tesseract-ocr-{ver}-eng", any_blurry
 
     @staticmethod
-    def _run_windows_ocr(file_bytes: bytes, ext: str) -> tuple[str, Optional[str]]:
-        tmp_path: Optional[str] = None
+    def _ocr_single_image_local(image_bytes: bytes, pytesseract, Output) -> Tuple[List[Tuple[str, float]], bool]:
+        with Image.open(io.BytesIO(image_bytes)) as raw_img:
+            oriented = ImageOps.exif_transpose(raw_img)
+            if oriented.mode == "RGBA":
+                bg = Image.new("RGB", oriented.size, (255, 255, 255))
+                bg.paste(oriented, mask=oriented.split()[3])
+                rgb_img = bg
+            else:
+                rgb_img = oriented.convert("RGB")
+
+        is_blurry = False
+        candidates: List[object] = []
+
         try:
-            normalized_bytes = file_bytes
-            out_suffix = ".png"
-            try:
-                img = Image.open(io.BytesIO(file_bytes))
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGB")
-                if img.width < 1200 and img.width > 0:
-                    scale = max(2, int(1200 / img.width))
-                    img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                normalized_bytes = buf.getvalue()
-            except Exception:
-                out_suffix = ext or ".png"
+            import cv2
+            import numpy as np
 
-            with tempfile.NamedTemporaryFile(delete=False, suffix=out_suffix) as tf:
-                tf.write(normalized_bytes)
-                tmp_path = tf.name
+            rgb_arr = np.array(rgb_img)
+            h, w = rgb_arr.shape[:2]
+            if w < 1400 and w > 0:
+                scale = min(3.0, 1800.0 / float(w))
+                rgb_arr = cv2.resize(
+                    rgb_arr,
+                    (min(3200, int(round(w * scale))), min(3200, int(round(h * scale)))),
+                    interpolation=cv2.INTER_CUBIC,
+                )
+            gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY)
+            lap = cv2.Laplacian(gray, cv2.CV_64F)
+            ink_mask = gray < 235
+            if np.any(ink_mask):
+                ys, xs = np.where(ink_mask)
+                roi_lap = lap[
+                    max(0, int(ys.min()) - 12) : min(gray.shape[0], int(ys.max()) + 13),
+                    max(0, int(xs.min()) - 12) : min(gray.shape[1], int(xs.max()) + 13),
+                ]
+                sharpness = float(roi_lap.var()) if roi_lap.size > 0 else float(lap.var())
+            else:
+                sharpness = float(lap.var())
+            is_blurry = sharpness < SHARPNESS_BLUR_THRESHOLD
 
-            ps_script = f"""
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
-$null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime]
-$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]
-function Await($WinRtTask, $ResultType) {{
-  $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
-  $netTask.Wait(-1) | Out-Null
-  $netTask.Result
-}}
-$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync("{tmp_path}")) ([Windows.Storage.StorageFile])
-$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
-$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
-$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {{
-  $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
-}}
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-if ($null -eq $engine) {{
-  $lang = [Windows.Globalization.Language]::new("en-US")
-  $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
-}}
-$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-$result.Lines | ForEach-Object {{ $_.Text }}
-"""
-            proc = subprocess.run(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                capture_output=True,
-                text=True,
-                timeout=20,
+            denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=50, sigmaSpace=50)
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(denoised)
+            blurred = cv2.GaussianBlur(clahe, (0, 0), 1.8)
+            sharpened = cv2.addWeighted(
+                clahe,
+                1.55 if sharpness < 140.0 else 1.2,
+                blurred,
+                -0.55 if sharpness < 140.0 else -0.2,
+                0,
             )
-            if proc.returncode != 0:
-                logger.warning("WIN_OCR_SUBPROCESS_ERROR rc=%d err=%s", proc.returncode, (proc.stderr or "")[:200])
-                return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
-            return proc.stdout.strip(), None
-        except Exception as exc:
-            logger.warning("WIN_OCR_EXCEPTION err=%s", str(exc))
-            return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
+            _, otsu_bin = cv2.threshold(sharpened, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            candidates = [sharpened, otsu_bin]
+        except ImportError:
+            # Pillow fallback preprocessing if OpenCV is absent
+            if rgb_img.width < 1400 and rgb_img.width > 0:
+                scale = max(2, int(1600 / rgb_img.width))
+                rgb_img = rgb_img.resize((rgb_img.width * scale, rgb_img.height * scale), Image.Resampling.LANCZOS)
+            candidates = [rgb_img.convert("L")]
+
+        def _extract_data(target_img, psm: int) -> Tuple[List[Tuple[str, float]], float]:
+            data = pytesseract.image_to_data(
+                target_img,
+                lang="eng",
+                config=f"--oem 3 --psm {psm}",
+                output_type=Output.DICT,
+            )
+            grouped: Dict[Tuple[int, int, int], List[Tuple[str, float]]] = {}
+            for idx in range(len(data.get("text", []))):
+                word = (data["text"][idx] or "").strip()
+                if not word:
+                    continue
                 try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+                    raw_c = float(data["conf"][idx])
+                except (TypeError, ValueError):
+                    raw_c = -1.0
+                c = max(0.0, min(1.0, raw_c / 100.0)) if raw_c >= 0 else 0.55
+                key = (int(data["block_num"][idx]), int(data["par_num"][idx]), int(data["line_num"][idx]))
+                grouped.setdefault(key, []).append((word, c))
+            out_lines: List[Tuple[str, float]] = []
+            confs: List[float] = []
+            for key in sorted(grouped.keys()):
+                toks = grouped[key]
+                txt = " ".join(w for w, _ in toks).strip()
+                if txt:
+                    mean_c = sum(c for _, c in toks) / len(toks)
+                    confs.append(mean_c)
+                    out_lines.append((txt, round(mean_c, 3)))
+            return out_lines, ((sum(confs) / len(confs)) if confs else 0.0)
+
+        best_lines, best_conf = _extract_data(candidates[0], psm=6)
+        best_score = len(best_lines) * (best_conf + 0.1)
+        if (best_conf < 0.72 or len(best_lines) < 2) and len(candidates) > 1:
+            for alt_img, alt_psm in ((candidates[1], 6), (candidates[0], 4)):
+                alt_lines, alt_conf = _extract_data(alt_img, psm=alt_psm)
+                alt_score = len(alt_lines) * (alt_conf + 0.1)
+                if alt_score > best_score and alt_lines:
+                    best_lines, best_conf, best_score = alt_lines, alt_conf, alt_score
+
+        if is_blurry:
+            best_lines = [(t, round(min(c, 0.65), 3)) for t, c in best_lines]
+        return best_lines, is_blurry
 
 
 def get_ocr_provider() -> DocumentIntelligenceProvider:
-    """Return configured external OCR provider or real local document/OCR extractor."""
+    """Return the configured Tesseract OCR provider (local or remote Docker microservice)."""
     settings = get_settings()
-    endpoint = (settings.DOCUMENT_INTELLIGENCE_ENDPOINT or "").strip()
-    api_key = (settings.DOCUMENT_INTELLIGENCE_API_KEY or "").strip()
-    provider_cfg = (settings.OCR_PROVIDER or "").strip().lower()
-
-    if endpoint or api_key:
-        if not endpoint or not api_key:
-            raise OCRExtractionError(
-                "External Document Intelligence OCR is partially configured. Set both DOCUMENT_INTELLIGENCE_ENDPOINT and DOCUMENT_INTELLIGENCE_API_KEY."
-            )
-        return ExternalDocumentIntelligenceProvider(endpoint=endpoint, api_key=api_key)
-
-    if provider_cfg in ("external", "external_document_intelligence", "azure", "document_intelligence"):
-        raise OCRExtractionError(
-            "OCR_PROVIDER is set to external Document Intelligence, but DOCUMENT_INTELLIGENCE_ENDPOINT / DOCUMENT_INTELLIGENCE_API_KEY are missing."
-        )
-
-    return LocalRealOCRProvider()
+    return TesseractOCRProvider(
+        service_url=settings.OCR_SERVICE_URL,
+        service_token=settings.OCR_SERVICE_TOKEN,
+        tesseract_cmd=settings.TESSERACT_CMD,
+    )

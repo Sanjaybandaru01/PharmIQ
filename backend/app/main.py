@@ -109,10 +109,10 @@ def create_app() -> FastAPI:
         except Exception:
             storage_ok = False
 
-        ocr_configured = bool(
-            (settings.DOCUMENT_INTELLIGENCE_ENDPOINT or "").strip()
-            and (settings.DOCUMENT_INTELLIGENCE_API_KEY or "").strip()
-        )
+        from app.ai.ocr_service import is_tesseract_ready
+
+        ocr_service_configured = bool((settings.OCR_SERVICE_URL or "").strip() and (settings.OCR_SERVICE_TOKEN or "").strip())
+        ocr_configured = ocr_service_configured or is_tesseract_ready(settings.TESSERACT_CMD)
         return {
             "status": "healthy" if (db_ok and storage_ok) else "degraded",
             "service": "PHARMIQ API",
@@ -122,8 +122,9 @@ def create_app() -> FastAPI:
             "database_connected": db_ok,
             "storage_backend": settings.STORAGE_BACKEND,
             "storage_configured": storage_ok,
-            "ocr_provider": settings.OCR_PROVIDER,
-            "ocr_external_configured": ocr_configured,
+            "ocr_provider": "tesseract_ocr",
+            "ocr_configured": ocr_configured,
+            "ocr_service_configured": ocr_service_configured,
             "celery_eager": settings.CELERY_TASK_ALWAYS_EAGER,
             "background_processing": "inline_eager" if settings.CELERY_TASK_ALWAYS_EAGER else "celery_redis",
             "serverless": settings.is_vercel,

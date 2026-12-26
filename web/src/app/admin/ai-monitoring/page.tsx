@@ -70,7 +70,9 @@ export default function AdminAIMonitoringPage() {
             {metrics.recent_jobs.map((j: any) => (
               <tr key={j.id}>
                 <td className="px-4 py-3 font-mono">{j.id.slice(0, 8)}</td>
-                <td className="px-4 py-3">{j.provider_name} ({j.model_version})</td>
+                <td className="px-4 py-3">
+                  {j.provider_name === "tesseract_ocr" ? "Tesseract OCR" : j.provider_name} ({j.model_version})
+                </td>
                 <td className="px-4 py-3"><StatusBadge label={j.status} /></td>
                 <td className="px-4 py-3">{j.requires_professional_review ? "Required" : "No"}</td>
                 <td className="px-4 py-3">{j.correction_count}</td>

@@ -102,10 +102,16 @@ def run_prescription_ai_pipeline(db: Session, prescription_id: str) -> AIProcess
                 if safety.requires_professional_review:
                     any_review_needed = True
 
+                resolved_brand = cand.brand_name or match_res.matched_brand_name
+                resolved_ingredient = (
+                    match_res.medicine.generic_name
+                    if match_res.medicine and match_res.matched_brand_name
+                    else cand.active_ingredient
+                )
                 snapshot = {
                     "extracted_name": cand.extracted_name,
-                    "brand_name": cand.brand_name,
-                    "active_ingredient": cand.active_ingredient,
+                    "brand_name": resolved_brand,
+                    "active_ingredient": resolved_ingredient,
                     "strength": cand.strength,
                     "dosage_form": cand.dosage_form,
                     "release_mechanism": cand.release_mechanism,
@@ -117,8 +123,8 @@ def run_prescription_ai_pipeline(db: Session, prescription_id: str) -> AIProcess
                     line_number=cand.line_number,
                     raw_text=cand.raw_text,
                     extracted_name=cand.extracted_name,
-                    brand_name=cand.brand_name,
-                    active_ingredient=cand.active_ingredient,
+                    brand_name=resolved_brand,
+                    active_ingredient=resolved_ingredient,
                     strength=cand.strength,
                     dosage_form=cand.dosage_form,
                     release_mechanism=cand.release_mechanism,

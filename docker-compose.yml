@@ -20,6 +20,15 @@ services:
     ports:
       - "6379:6379"
 
+  ocr_service:
+    build:
+      context: ./ocr-service
+    ports:
+      - "8001:8001"
+    environment:
+      OCR_SERVICE_TOKEN: dev_ocr_service_token
+      PORT: "8001"
+
   backend:
     build:
       context: ./backend
@@ -32,6 +41,9 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      OCR_PROVIDER: tesseract_ocr
+      OCR_SERVICE_URL: http://ocr_service:8001
+      OCR_SERVICE_TOKEN: dev_ocr_service_token
       ENVIRONMENT: development
     volumes:
       - storage_vault:/app/storage_vault
@@ -39,6 +51,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_started
+      ocr_service:
         condition: service_started
 
   celery_worker:
@@ -51,12 +65,17 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       CELERY_TASK_ALWAYS_EAGER: "false"
+      OCR_PROVIDER: tesseract_ocr
+      OCR_SERVICE_URL: http://ocr_service:8001
+      OCR_SERVICE_TOKEN: dev_ocr_service_token
     volumes:
       - storage_vault:/app/storage_vault
     depends_on:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_started
+      ocr_service:
         condition: service_started
 
   web:

@@ -133,4 +133,5 @@ def test_vercel_fastapi_health_endpoint():
     assert body["database_configured"] is True
     assert body["storage_configured"] is True
     assert "storage_backend" in body
-    assert "ocr_external_configured" in body
+    assert body["ocr_provider"] == "tesseract_ocr"
+    assert "ocr_configured" in body

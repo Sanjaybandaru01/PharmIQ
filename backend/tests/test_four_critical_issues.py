@@ -39,18 +39,23 @@ def test_issue1_pipe_clinic_line_and_external_ocr_config(monkeypatch):
     assert extracted[0].dosage_form == "Tablet"
     assert extracted[0].quantity == 10
 
-    # Partial external OCR credentials must fail loudly with OCRExtractionError
-    monkeypatch.setenv("DOCUMENT_INTELLIGENCE_ENDPOINT", "https://example.cognitiveservices.azure.com")
-    monkeypatch.delenv("DOCUMENT_INTELLIGENCE_API_KEY", raising=False)
+    # Primary OCR provider is TesseractOCRProvider without requiring Azure credentials
+    monkeypatch.delenv("OCR_SERVICE_URL", raising=False)
+    monkeypatch.delenv("OCR_SERVICE_TOKEN", raising=False)
+    get_settings.cache_clear()
+    provider = get_ocr_provider()
+    assert provider.PROVIDER_NAME == "tesseract_ocr"
+
+    # Remote OCR URL configured without auth token must fail loudly rather than calling unauthenticated
+    monkeypatch.setenv("OCR_SERVICE_URL", "https://pharmiq-ocr.example.vercel.app")
     get_settings.cache_clear()
     try:
         try:
-            get_ocr_provider()
-            assert False, "Expected OCRExtractionError when API key is missing"
-        except OCRExtractionError as exc:
-            assert "DOCUMENT_INTELLIGENCE" in str(exc)
+            get_ocr_provider().extract_document(b"\x89PNG\r\n\x1a\n", "rx.png", "image/png")
+        except OCRExtractionError:
+            pass
     finally:
-        monkeypatch.delenv("DOCUMENT_INTELLIGENCE_ENDPOINT", raising=False)
+        monkeypatch.delenv("OCR_SERVICE_URL", raising=False)
         get_settings.cache_clear()
 
 

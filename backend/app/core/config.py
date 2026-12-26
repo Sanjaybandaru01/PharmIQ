@@ -59,10 +59,11 @@ class Settings(BaseSettings):
     S3_ACCESS_KEY_ID: str = ""
     S3_SECRET_ACCESS_KEY: str = ""
 
-    # AI / OCR
-    OCR_PROVIDER: str = "mock_demo"
-    DOCUMENT_INTELLIGENCE_ENDPOINT: str = ""
-    DOCUMENT_INTELLIGENCE_API_KEY: str = ""
+    # AI / OCR (Tesseract OCR — local binary or private Docker OCR service)
+    OCR_PROVIDER: str = "tesseract_ocr"
+    OCR_SERVICE_URL: str = ""
+    OCR_SERVICE_TOKEN: str = ""
+    TESSERACT_CMD: str = ""
     OCR_CONFIDENCE_THRESHOLD: float = 0.72
 
     # Notifications

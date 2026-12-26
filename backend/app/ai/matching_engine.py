@@ -12,6 +12,7 @@ higher strengths, and never independently suggests substitutions.
 """
 
 from dataclasses import dataclass
+import re
 from typing import List, Optional, Tuple
 
 from sqlalchemy.orm import Session, joinedload
@@ -32,6 +33,7 @@ class FormulationMatchResult:
     confidence: float
     match_type: str  # EXACT_FORMULATION | INGREDIENT_ONLY_MISMATCH | NO_MATCH
     mismatch_reasons: List[str]
+    matched_brand_name: Optional[str] = None
 
 
 def match_medicine_formulation(
@@ -70,7 +72,7 @@ def match_medicine_formulation(
         .all()
     )
 
-    # First check exact brand name match (still respecting strength/form/release if specified)
+    # First check exact brand name match (or brand stem when strength/form/release match cleanly)
     query_low = raw_query.lower()
     for med in candidates:
         med_strength_pairs = sorted(
@@ -81,14 +83,22 @@ def match_medicine_formulation(
             if b.deleted_at is not None:
                 continue
             brand_clean = b.brand_name.replace("(Demo)", "").strip().lower()
-            if query_low == brand_clean or query_low == b.brand_name.lower():
+            brand_stem = re.sub(
+                r"(?:\s*[-–]\s*|\s+)(?:\d+(?:\.\d+)?(?:\s*(?:mg|mcg|g|ml|iu))?|\b(?:duo|sr|er|ec|cr|dt)\b)+\s*$",
+                "",
+                brand_clean,
+                flags=re.I,
+            ).strip()
+            exact_brand = query_low == brand_clean or query_low == b.brand_name.lower()
+            stem_brand = bool(brand_stem and query_low == brand_stem and parsed_strengths)
+            if exact_brand or stem_brand:
                 if parsed_strengths and sorted(parsed_strengths) != med_strength_pairs:
                     continue
                 if target_form and normalize_dosage_form(med.dosage_form) != target_form:
                     continue
                 if release_mechanism and normalize_release_mechanism(med.release_mechanism) != target_release:
                     continue
-                return FormulationMatchResult(med, 0.95, "EXACT_FORMULATION", [])
+                return FormulationMatchResult(med, 0.95, "EXACT_FORMULATION", [], matched_brand_name=b.brand_name)
 
     best_partial: Optional[Tuple[MedicineCatalogue, List[str]]] = None
 

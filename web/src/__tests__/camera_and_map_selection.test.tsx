@@ -107,8 +107,8 @@ describe("PHARMIQ Camera Capture & Interactive Map Selection", () => {
           status: "REVIEW_REQUIRED",
           created_at: "2026-12-23T09:00:00Z",
           ai_job: {
-            provider_name: "local_document_ocr",
-            model_version: "pypdf+winocr-1.0",
+            provider_name: "tesseract_ocr",
+            model_version: "tesseract-ocr-5-eng",
             status: "COMPLETED",
             requires_professional_review: false,
             processing_ms: 25,

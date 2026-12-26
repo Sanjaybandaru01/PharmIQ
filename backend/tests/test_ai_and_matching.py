@@ -43,7 +43,17 @@ def test_formulation_matching_enforces_exact_strength_form_and_release(db_sessio
     assert mismatch_str.medicine is None
 
 
-def test_blank_image_never_fabricates_medicines(client):
+def test_blank_image_never_fabricates_medicines(client, monkeypatch):
+    import pytesseract
+
+    monkeypatch.setattr("app.ai.ocr_service._find_tesseract_cmd", lambda _cmd="": "tesseract")
+    monkeypatch.setattr(
+        pytesseract,
+        "image_to_data",
+        lambda *args, **kwargs: {"text": [], "conf": [], "block_num": [], "par_num": [], "line_num": []},
+    )
+    monkeypatch.setattr(pytesseract, "get_tesseract_version", lambda: "5.3.0")
+
     patient_hdrs = auth_header(client, "patient@pharmiq.demo", "Patient@123")
     buf = io.BytesIO()
     Image.new("RGB", (200, 100), color="white").save(buf, format="PNG")
