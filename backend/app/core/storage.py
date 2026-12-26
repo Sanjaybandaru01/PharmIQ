@@ -1,6 +1,8 @@
 """Protected private object storage abstraction for prescription images and pharmacy licences."""
 
 from abc import ABC, abstractmethod
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import mimetypes
 from pathlib import Path
 import re
@@ -194,10 +196,64 @@ class SupabasePrivateStorage(ObjectStorageProvider):
         return f"{settings.API_V1_PREFIX}/files/access?key={object_key}&uid={viewer_user_id}&exp={exp}&sig={sig}"
 
 
+class VercelBlobPrivateStorage(ObjectStorageProvider):
+    """Stores sensitive files in a private Vercel Blob store using BLOB_READ_WRITE_TOKEN."""
+
+    def __init__(self, token: str = ""):
+        self.token = token.strip() or None
+
+    @staticmethod
+    def _run_sync(fn, *args, **kwargs):
+        try:
+            asyncio.get_running_loop()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(fn, *args, **kwargs).result()
+        except RuntimeError:
+            return fn(*args, **kwargs)
+
+    def save_bytes(self, category: str, owner_id: str, filename: str, data: bytes) -> str:
+        from vercel.blob import sync as vblob
+
+        object_key = self.validate_and_build_key(category, owner_id, filename, data)
+        media_type, _ = mimetypes.guess_type(filename)
+        self._run_sync(
+            vblob.put_blob,
+            object_key,
+            data,
+            access="private",
+            content_type=media_type or "application/octet-stream",
+            add_random_suffix=False,
+            allow_overwrite=True,
+            token=self.token,
+        )
+        return object_key
+
+    def read_bytes(self, object_key: str) -> bytes:
+        from vercel.blob import BlobNotFoundError, sync as vblob
+
+        try:
+            result = self._run_sync(vblob.get_blob, object_key, access="private", token=self.token)
+            return result.body
+        except BlobNotFoundError as exc:
+            raise FileNotFoundError(f"Object not found: {object_key}") from exc
+
+    def delete_object(self, object_key: str) -> None:
+        from vercel.blob import sync as vblob
+
+        self._run_sync(vblob.delete_blob, object_key, token=self.token)
+
+    def get_signed_access_url(self, object_key: str, viewer_user_id: str) -> str:
+        settings = get_settings()
+        sig, exp = generate_signed_file_token(object_key, viewer_user_id)
+        return f"{settings.API_V1_PREFIX}/files/access?key={object_key}&uid={viewer_user_id}&exp={exp}&sig={sig}"
+
+
 def get_storage_provider() -> ObjectStorageProvider:
     """Factory returning the configured storage provider."""
     settings = get_settings()
     backend = (settings.STORAGE_BACKEND or "local_private").strip().lower()
+    if backend == "vercel_blob":
+        return VercelBlobPrivateStorage(token=settings.BLOB_READ_WRITE_TOKEN)
     if backend == "supabase":
         return SupabasePrivateStorage(
             supabase_url=settings.SUPABASE_URL,
@@ -214,6 +270,6 @@ def get_storage_provider() -> ObjectStorageProvider:
         )
     if settings.is_vercel and settings.ENVIRONMENT.strip().lower() == "production":
         raise ValueError(
-            "local_private storage is not persistent in Vercel production. Configure STORAGE_BACKEND=supabase or s3."
+            "local_private storage is not persistent in Vercel production. Configure STORAGE_BACKEND=vercel_blob, supabase, or s3."
         )
     return LocalPrivateStorage(settings.storage_root)

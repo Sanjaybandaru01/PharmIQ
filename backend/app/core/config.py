@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     # Object Storage
     STORAGE_BACKEND: str = "local_private"
     LOCAL_STORAGE_PATH: str = "./storage_vault"
+    BLOB_READ_WRITE_TOKEN: str = ""
     SUPABASE_URL: str = ""
     SUPABASE_SERVICE_ROLE_KEY: str = ""
     SUPABASE_STORAGE_BUCKET: str = "pharmiq-private-documents"

@@ -35,6 +35,10 @@ def ensure_db_initialized() -> None:
     global _db_initialized
     if _db_initialized:
         return
+    settings = get_settings()
+    if settings.is_vercel and not settings.is_postgres:
+        # Never use ephemeral/read-only SQLite in Vercel serverless production.
+        return
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
@@ -46,7 +50,11 @@ def ensure_db_initialized() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    ensure_db_initialized()
+    try:
+        ensure_db_initialized()
+    except Exception:
+        # Let /health surface exact DB connectivity status instead of failing cold-start ASGI boot.
+        pass
     yield
 
 
@@ -81,13 +89,16 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["System"])
     def health_check():
+        db_configured = not (settings.is_vercel and not settings.is_postgres)
         db_ok = False
-        try:
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
-            db_ok = True
-        except Exception:
-            db_ok = False
+        if db_configured:
+            try:
+                ensure_db_initialized()
+                with engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+                db_ok = True
+            except Exception:
+                db_ok = False
 
         ocr_configured = bool(
             (settings.DOCUMENT_INTELLIGENCE_ENDPOINT or "").strip()
@@ -98,6 +109,7 @@ def create_app() -> FastAPI:
             "service": "PHARMIQ API",
             "version": settings.APP_VERSION,
             "environment": settings.ENVIRONMENT,
+            "database_configured": db_configured,
             "database_connected": db_ok,
             "storage_backend": settings.STORAGE_BACKEND,
             "ocr_external_configured": ocr_configured,

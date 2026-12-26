@@ -5,25 +5,26 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 import pytest
 
-from api.index import app as vercel_app
 from app.core.config import Settings
 from app.core.storage import (
     LocalPrivateStorage,
     ObjectStorageProvider,
     S3PrivateStorage,
     SupabasePrivateStorage,
+    VercelBlobPrivateStorage,
     get_storage_provider,
 )
+from app.main import app as fastapi_app
 
 
 def test_database_url_normalization_and_cors_trailing_slash():
     s1 = Settings(
         DATABASE_URL="postgres://user:pass@db.example.com:5432/pharmiq",
-        CORS_ORIGINS="https://pharmiq.vercel.app/, http://localhost:3000 ",
+        CORS_ORIGINS="https://pharmiq-platform.vercel.app/, http://localhost:3000 ",
     )
     assert s1.sqlalchemy_database_url == "postgresql+psycopg://user:pass@db.example.com:5432/pharmiq"
     assert s1.is_postgres is True
-    assert s1.cors_origins_list == ["https://pharmiq.vercel.app", "http://localhost:3000"]
+    assert s1.cors_origins_list == ["https://pharmiq-platform.vercel.app", "http://localhost:3000"]
 
     s2 = Settings(DATABASE_URL="postgresql://user:pass@db.example.com:5432/pharmiq")
     assert s2.sqlalchemy_database_url == "postgresql+psycopg://user:pass@db.example.com:5432/pharmiq"
@@ -33,9 +34,28 @@ def test_database_url_normalization_and_cors_trailing_slash():
     assert s3.is_postgres is False
 
 
-def test_storage_provider_selects_supabase_s3_and_blocks_ephemeral_on_vercel_prod():
+def test_storage_provider_selects_vercel_blob_supabase_s3_and_blocks_ephemeral_on_vercel_prod():
     key = ObjectStorageProvider.validate_and_build_key("prescriptions", "user-1", "rx.png", b"pngbytes")
     assert key.startswith("prescriptions/user-1/") and key.endswith(".png")
+
+    # Vercel Blob private storage selection + upload/read
+    class _BlobNotFound(Exception):
+        pass
+
+    mock_sync = MagicMock()
+    mock_sync.get_blob.return_value = MagicMock(body=b"blob-rx")
+    mock_blob_mod = MagicMock(sync=mock_sync, BlobNotFoundError=_BlobNotFound)
+    mock_vercel_pkg = MagicMock(blob=mock_blob_mod)
+    with patch.dict("sys.modules", {"vercel": mock_vercel_pkg, "vercel.blob": mock_blob_mod}):
+        vb_settings = Settings(STORAGE_BACKEND="vercel_blob", BLOB_READ_WRITE_TOKEN="vercel_blob_rw_test")
+        with patch("app.core.storage.get_settings", return_value=vb_settings):
+            vb_provider = get_storage_provider()
+            assert isinstance(vb_provider, VercelBlobPrivateStorage)
+            vkey = vb_provider.save_bytes("prescriptions", "u1", "rx.png", b"pngbytes")
+            assert vkey.startswith("prescriptions/u1/")
+            mock_sync.put_blob.assert_called_once()
+            assert vb_provider.read_bytes(vkey) == b"blob-rx"
+            assert "/files/access?" in vb_provider.get_signed_access_url(vkey, "u1")
 
     # S3 provider selection
     mock_client = MagicMock()
@@ -91,12 +111,13 @@ def test_storage_provider_selects_supabase_s3_and_blocks_ephemeral_on_vercel_pro
         assert isinstance(get_storage_provider(), LocalPrivateStorage)
 
 
-def test_vercel_entrypoint_and_health_endpoint():
-    client = TestClient(vercel_app)
+def test_vercel_fastapi_health_endpoint():
+    client = TestClient(fastapi_app)
     res = client.get("/health")
     assert res.status_code == 200
     body = res.json()
     assert body["service"] == "PHARMIQ API"
     assert body["database_connected"] is True
+    assert body["database_configured"] is True
     assert "storage_backend" in body
     assert "ocr_external_configured" in body
