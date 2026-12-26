@@ -117,7 +117,9 @@ def test_vercel_fastapi_health_endpoint():
     assert res.status_code == 200
     body = res.json()
     assert body["service"] == "PHARMIQ API"
+    assert body["status"] == "healthy"
     assert body["database_connected"] is True
     assert body["database_configured"] is True
+    assert body["storage_configured"] is True
     assert "storage_backend" in body
     assert "ocr_external_configured" in body

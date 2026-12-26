@@ -17,8 +17,12 @@ engine_kwargs: dict = {
 }
 if db_url.startswith("sqlite"):
     engine_kwargs["connect_args"] = {"check_same_thread": False}
-elif settings.use_serverless_null_pool:
-    engine_kwargs["poolclass"] = NullPool
+else:
+    if settings.use_serverless_null_pool:
+        engine_kwargs["poolclass"] = NullPool
+    # Supavisor / PgBouncer transaction poolers (:6543) do not support prepared statements in psycopg3.
+    if ":6543" in db_url or settings.use_serverless_null_pool:
+        engine_kwargs["connect_args"] = {"prepare_threshold": None}
 
 engine = create_engine(db_url, **engine_kwargs)
 

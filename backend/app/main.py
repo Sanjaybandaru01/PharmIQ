@@ -89,6 +89,8 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["System"])
     def health_check():
+        from app.core.storage import get_storage_provider
+
         db_configured = not (settings.is_vercel and not settings.is_postgres)
         db_ok = False
         if db_configured:
@@ -100,20 +102,30 @@ def create_app() -> FastAPI:
             except Exception:
                 db_ok = False
 
+        storage_ok = False
+        try:
+            get_storage_provider()
+            storage_ok = True
+        except Exception:
+            storage_ok = False
+
         ocr_configured = bool(
             (settings.DOCUMENT_INTELLIGENCE_ENDPOINT or "").strip()
             and (settings.DOCUMENT_INTELLIGENCE_API_KEY or "").strip()
         )
         return {
-            "status": "ok" if db_ok else "degraded",
+            "status": "healthy" if (db_ok and storage_ok) else "degraded",
             "service": "PHARMIQ API",
             "version": settings.APP_VERSION,
             "environment": settings.ENVIRONMENT,
             "database_configured": db_configured,
             "database_connected": db_ok,
             "storage_backend": settings.STORAGE_BACKEND,
+            "storage_configured": storage_ok,
+            "ocr_provider": settings.OCR_PROVIDER,
             "ocr_external_configured": ocr_configured,
             "celery_eager": settings.CELERY_TASK_ALWAYS_EAGER,
+            "background_processing": "inline_eager" if settings.CELERY_TASK_ALWAYS_EAGER else "celery_redis",
             "serverless": settings.is_vercel,
         }
 
