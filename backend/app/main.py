@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy import text
 
 from app.api.routers import (
     admin,
@@ -26,14 +27,26 @@ from app.db.session import SessionLocal, engine
 import app.models  # noqa: F401
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
+_db_initialized = False
+
+
+def ensure_db_initialized() -> None:
+    """Ensure tables exist and reference medicine catalogue is seeded once per process."""
+    global _db_initialized
+    if _db_initialized:
+        return
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
         seed_reference_catalogue(db)
+        _db_initialized = True
     finally:
         db.close()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_db_initialized()
     yield
 
 
@@ -68,7 +81,29 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["System"])
     def health_check():
-        return {"status": "ok", "service": "PHARMIQ API", "version": settings.APP_VERSION}
+        db_ok = False
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            db_ok = True
+        except Exception:
+            db_ok = False
+
+        ocr_configured = bool(
+            (settings.DOCUMENT_INTELLIGENCE_ENDPOINT or "").strip()
+            and (settings.DOCUMENT_INTELLIGENCE_API_KEY or "").strip()
+        )
+        return {
+            "status": "ok" if db_ok else "degraded",
+            "service": "PHARMIQ API",
+            "version": settings.APP_VERSION,
+            "environment": settings.ENVIRONMENT,
+            "database_connected": db_ok,
+            "storage_backend": settings.STORAGE_BACKEND,
+            "ocr_external_configured": ocr_configured,
+            "celery_eager": settings.CELERY_TASK_ALWAYS_EAGER,
+            "serverless": settings.is_vercel,
+        }
 
     prefix = settings.API_V1_PREFIX
     app.include_router(auth.router, prefix=prefix)

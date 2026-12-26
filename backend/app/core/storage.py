@@ -1,9 +1,12 @@
 """Protected private object storage abstraction for prescription images and pharmacy licences."""
 
 from abc import ABC, abstractmethod
+import mimetypes
 from pathlib import Path
 import re
 import uuid
+
+import httpx
 
 from app.core.config import get_settings
 from app.core.security import generate_signed_file_token
@@ -131,15 +134,86 @@ class S3PrivateStorage(ObjectStorageProvider):
         return f"{settings.API_V1_PREFIX}/files/access?key={object_key}&uid={viewer_user_id}&exp={exp}&sig={sig}"
 
 
+class SupabasePrivateStorage(ObjectStorageProvider):
+    """Stores sensitive files in a private Supabase Storage bucket using service-role auth."""
+
+    def __init__(self, supabase_url: str, service_role_key: str, bucket_name: str):
+        if not supabase_url or not service_role_key or not bucket_name:
+            raise ValueError(
+                "SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_STORAGE_BUCKET must be configured when STORAGE_BACKEND=supabase"
+            )
+        self.base_url = supabase_url.rstrip("/")
+        self.service_role_key = service_role_key
+        self.bucket = bucket_name
+
+    def _headers(self, content_type: str | None = None) -> dict[str, str]:
+        headers = {
+            "Authorization": f"Bearer {self.service_role_key}",
+            "apikey": self.service_role_key,
+        }
+        if content_type:
+            headers["Content-Type"] = content_type
+        return headers
+
+    def save_bytes(self, category: str, owner_id: str, filename: str, data: bytes) -> str:
+        object_key = self.validate_and_build_key(category, owner_id, filename, data)
+        media_type, _ = mimetypes.guess_type(filename)
+        url = f"{self.base_url}/storage/v1/object/{self.bucket}/{object_key}"
+        resp = httpx.post(
+            url,
+            headers={**self._headers(media_type or "application/octet-stream"), "x-upsert": "true"},
+            content=data,
+            timeout=30.0,
+        )
+        if resp.status_code >= 400:
+            raise ValueError(f"Private storage upload failed ({resp.status_code})")
+        return object_key
+
+    def read_bytes(self, object_key: str) -> bytes:
+        url = f"{self.base_url}/storage/v1/object/authenticated/{self.bucket}/{object_key}"
+        resp = httpx.get(url, headers=self._headers(), timeout=30.0)
+        if resp.status_code == 404:
+            raise FileNotFoundError(f"Object not found: {object_key}")
+        resp.raise_for_status()
+        return resp.content
+
+    def delete_object(self, object_key: str) -> None:
+        url = f"{self.base_url}/storage/v1/object/{self.bucket}"
+        resp = httpx.delete(
+            url,
+            headers=self._headers("application/json"),
+            json={"prefixes": [object_key]},
+            timeout=15.0,
+        )
+        if resp.status_code >= 400 and resp.status_code != 404:
+            resp.raise_for_status()
+
+    def get_signed_access_url(self, object_key: str, viewer_user_id: str) -> str:
+        settings = get_settings()
+        sig, exp = generate_signed_file_token(object_key, viewer_user_id)
+        return f"{settings.API_V1_PREFIX}/files/access?key={object_key}&uid={viewer_user_id}&exp={exp}&sig={sig}"
+
+
 def get_storage_provider() -> ObjectStorageProvider:
     """Factory returning the configured storage provider."""
     settings = get_settings()
-    if (settings.STORAGE_BACKEND or "").strip().lower() == "s3":
+    backend = (settings.STORAGE_BACKEND or "local_private").strip().lower()
+    if backend == "supabase":
+        return SupabasePrivateStorage(
+            supabase_url=settings.SUPABASE_URL,
+            service_role_key=settings.SUPABASE_SERVICE_ROLE_KEY,
+            bucket_name=settings.SUPABASE_STORAGE_BUCKET,
+        )
+    if backend == "s3":
         return S3PrivateStorage(
             bucket_name=settings.S3_BUCKET_NAME,
             region=settings.S3_REGION,
             endpoint_url=settings.S3_ENDPOINT_URL,
             access_key_id=settings.S3_ACCESS_KEY_ID,
             secret_access_key=settings.S3_SECRET_ACCESS_KEY,
+        )
+    if settings.is_vercel and settings.ENVIRONMENT.strip().lower() == "production":
+        raise ValueError(
+            "local_private storage is not persistent in Vercel production. Configure STORAGE_BACKEND=supabase or s3."
         )
     return LocalPrivateStorage(settings.storage_root)

@@ -1,6 +1,7 @@
 """Core configuration settings for PHARMIQ."""
 
 from functools import lru_cache
+import os
 from pathlib import Path
 from typing import List
 
@@ -36,6 +37,7 @@ class Settings(BaseSettings):
     # Database: SQLite default for seamless local dev; PostgreSQL+PostGIS in Docker/Prod
     DATABASE_URL: str = "sqlite:///./pharmiq_local.db"
     USE_POSTGIS: bool = False
+    USE_NULL_POOL: bool = False
 
     # Redis & Celery
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -46,6 +48,9 @@ class Settings(BaseSettings):
     # Object Storage
     STORAGE_BACKEND: str = "local_private"
     LOCAL_STORAGE_PATH: str = "./storage_vault"
+    SUPABASE_URL: str = ""
+    SUPABASE_SERVICE_ROLE_KEY: str = ""
+    SUPABASE_STORAGE_BUCKET: str = "pharmiq-private-documents"
     S3_BUCKET_NAME: str = ""
     S3_REGION: str = "ap-south-1"
     S3_ENDPOINT_URL: str = ""
@@ -82,6 +87,14 @@ class Settings(BaseSettings):
     @property
     def is_postgres(self) -> bool:
         return self.sqlalchemy_database_url.startswith("postgresql")
+
+    @property
+    def is_vercel(self) -> bool:
+        return os.getenv("VERCEL", "").strip().lower() in ("1", "true", "yes")
+
+    @property
+    def use_serverless_null_pool(self) -> bool:
+        return self.USE_NULL_POOL or self.is_vercel
 
     @property
     def storage_root(self) -> Path:

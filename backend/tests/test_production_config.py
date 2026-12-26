@@ -1,9 +1,19 @@
-"""Tests for cloud/production deployment configuration helpers."""
+"""Tests for cloud/production & Vercel serverless deployment configuration."""
 
 from unittest.mock import MagicMock, patch
 
+from fastapi.testclient import TestClient
+import pytest
+
+from api.index import app as vercel_app
 from app.core.config import Settings
-from app.core.storage import LocalPrivateStorage, ObjectStorageProvider, S3PrivateStorage, get_storage_provider
+from app.core.storage import (
+    LocalPrivateStorage,
+    ObjectStorageProvider,
+    S3PrivateStorage,
+    SupabasePrivateStorage,
+    get_storage_provider,
+)
 
 
 def test_database_url_normalization_and_cors_trailing_slash():
@@ -23,10 +33,11 @@ def test_database_url_normalization_and_cors_trailing_slash():
     assert s3.is_postgres is False
 
 
-def test_storage_provider_selects_s3_and_preserves_private_signed_urls():
+def test_storage_provider_selects_supabase_s3_and_blocks_ephemeral_on_vercel_prod():
     key = ObjectStorageProvider.validate_and_build_key("prescriptions", "user-1", "rx.png", b"pngbytes")
     assert key.startswith("prescriptions/user-1/") and key.endswith(".png")
 
+    # S3 provider selection
     mock_client = MagicMock()
     mock_boto3 = MagicMock()
     mock_boto3.client.return_value = mock_client
@@ -47,6 +58,45 @@ def test_storage_provider_selects_s3_and_preserves_private_signed_urls():
             signed = provider.get_signed_access_url(saved_key, "u1")
             assert "/files/access?" in signed
 
+    # Supabase private storage provider selection + upload/read
+    supa_settings = Settings(
+        STORAGE_BACKEND="supabase",
+        SUPABASE_URL="https://demo.supabase.co",
+        SUPABASE_SERVICE_ROLE_KEY="service-role-placeholder",
+        SUPABASE_STORAGE_BUCKET="pharmiq-private-documents",
+    )
+    with patch("app.core.storage.get_settings", return_value=supa_settings):
+        supa_provider = get_storage_provider()
+        assert isinstance(supa_provider, SupabasePrivateStorage)
+        mock_post_resp = MagicMock(status_code=200)
+        mock_get_resp = MagicMock(status_code=200, content=b"rx-bytes")
+        with patch("app.core.storage.httpx.post", return_value=mock_post_resp) as m_post, patch(
+            "app.core.storage.httpx.get", return_value=mock_get_resp
+        ) as m_get:
+            skey = supa_provider.save_bytes("licences", "owner-1", "licence.pdf", b"%PDF-1.4")
+            assert skey.startswith("licences/owner-1/")
+            m_post.assert_called_once()
+            assert supa_provider.read_bytes(skey) == b"rx-bytes"
+            m_get.assert_called_once()
+            assert "/files/access?" in supa_provider.get_signed_access_url(skey, "owner-1")
+
+    # Vercel production must reject ephemeral local_private filesystem storage
+    ephemeral_prod = Settings(ENVIRONMENT="production", STORAGE_BACKEND="local_private")
+    with patch("app.core.storage.get_settings", return_value=ephemeral_prod), patch.dict("os.environ", {"VERCEL": "1"}):
+        with pytest.raises(ValueError, match="not persistent in Vercel production"):
+            get_storage_provider()
+
     local_settings = Settings(STORAGE_BACKEND="local_private")
     with patch("app.core.storage.get_settings", return_value=local_settings):
         assert isinstance(get_storage_provider(), LocalPrivateStorage)
+
+
+def test_vercel_entrypoint_and_health_endpoint():
+    client = TestClient(vercel_app)
+    res = client.get("/health")
+    assert res.status_code == 200
+    body = res.json()
+    assert body["service"] == "PHARMIQ API"
+    assert body["database_connected"] is True
+    assert "storage_backend" in body
+    assert "ocr_external_configured" in body

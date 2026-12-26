@@ -4,22 +4,23 @@ from typing import Generator
 
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from app.core.config import get_settings
 
 settings = get_settings()
 db_url = settings.sqlalchemy_database_url
 
-connect_args = {}
+engine_kwargs: dict = {
+    "pool_pre_ping": True,
+    "future": True,
+}
 if db_url.startswith("sqlite"):
-    connect_args = {"check_same_thread": False}
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+elif settings.use_serverless_null_pool:
+    engine_kwargs["poolclass"] = NullPool
 
-engine = create_engine(
-    db_url,
-    connect_args=connect_args,
-    pool_pre_ping=True,
-    future=True,
-)
+engine = create_engine(db_url, **engine_kwargs)
 
 if db_url.startswith("sqlite"):
     @event.listens_for(engine, "connect")
