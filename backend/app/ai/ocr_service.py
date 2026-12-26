@@ -335,8 +335,11 @@ class LocalRealOCRProvider(DocumentIntelligenceProvider):
                     notice = win_err
                     ocr_configured = False
             else:
-                ocr_configured = False
-                notice = "External Document Intelligence credentials are not configured (DOCUMENT_INTELLIGENCE_ENDPOINT / DOCUMENT_INTELLIGENCE_API_KEY). Please configure credentials or add medicines manually."
+                text_extracted, linux_err = self._run_tesseract_ocr(file_bytes)
+                conf = 0.78
+                if linux_err:
+                    notice = linux_err
+                    ocr_configured = False
 
         prescriber, rx_date, lines = _filter_prescription_lines(text_extracted, default_conf=conf)
         if not lines and not notice:
@@ -360,6 +363,29 @@ class LocalRealOCRProvider(DocumentIntelligenceProvider):
             processing_ms=elapsed,
             notice=notice,
         )
+
+    @staticmethod
+    def _run_tesseract_ocr(file_bytes: bytes) -> tuple[str, Optional[str]]:
+        import shutil
+
+        if not shutil.which("tesseract"):
+            return "", "External Document Intelligence credentials are not configured (DOCUMENT_INTELLIGENCE_ENDPOINT / DOCUMENT_INTELLIGENCE_API_KEY). Please configure credentials or add medicines manually."
+        try:
+            import pytesseract
+
+            img = Image.open(io.BytesIO(file_bytes))
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            if img.width < 1200 and img.width > 0:
+                scale = max(2, int(1200 / img.width))
+                img = img.resize((img.width * scale, img.height * scale), Image.Resampling.LANCZOS)
+            text = pytesseract.image_to_string(img)
+            if not text.strip():
+                return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
+            return text.strip(), None
+        except Exception as exc:
+            logger.warning("TESSERACT_OCR_EXCEPTION err=%s", str(exc))
+            return "", "Image OCR could not read text from this image. Please verify or enter medicines manually."
 
     @staticmethod
     def _run_windows_ocr(file_bytes: bytes, ext: str) -> tuple[str, Optional[str]]:

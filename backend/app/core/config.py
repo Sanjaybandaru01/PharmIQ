@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # Object Storage
     STORAGE_BACKEND: str = "local_private"
     LOCAL_STORAGE_PATH: str = "./storage_vault"
+    S3_BUCKET_NAME: str = ""
+    S3_REGION: str = "ap-south-1"
+    S3_ENDPOINT_URL: str = ""
+    S3_ACCESS_KEY_ID: str = ""
+    S3_SECRET_ACCESS_KEY: str = ""
 
     # AI / OCR
     OCR_PROVIDER: str = "mock_demo"
@@ -63,11 +68,20 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> List[str]:
-        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        return [o.strip().rstrip("/") for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def sqlalchemy_database_url(self) -> str:
+        url = (self.DATABASE_URL or "").strip()
+        if url.startswith("postgres://"):
+            return "postgresql+psycopg://" + url[len("postgres://") :]
+        if url.startswith("postgresql://") and "+psycopg" not in url.split("://", 1)[0]:
+            return "postgresql+psycopg://" + url[len("postgresql://") :]
+        return url
 
     @property
     def is_postgres(self) -> bool:
-        return self.DATABASE_URL.startswith("postgresql")
+        return self.sqlalchemy_database_url.startswith("postgresql")
 
     @property
     def storage_root(self) -> Path:
