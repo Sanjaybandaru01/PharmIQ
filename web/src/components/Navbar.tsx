@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -19,8 +20,12 @@ import {
   X,
 } from "lucide-react";
 import { BrandLogo } from "@/components/BrandLogo";
-import { MapLocationPickerModal } from "@/components/MapLocationPickerModal";
 import { useAuth } from "@/context/AuthContext";
+
+const MapLocationPickerModal = dynamic(
+  () => import("@/components/MapLocationPickerModal").then((m) => m.MapLocationPickerModal),
+  { ssr: false }
+);
 import { apiFetch } from "@/lib/api";
 
 interface NotificationItem {
@@ -115,7 +120,7 @@ export function Navbar() {
         setUnread(res.unread_count);
       })
       .catch(() => {});
-  }, [user, pathname]);
+  }, [user?.id]);
 
   const handleGeocodeSearch = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -317,10 +317,12 @@ def test_tesseract_clear_blurry_pdf_and_fallback_ocr_scenarios(client, monkeypat
             raise httpx.ConnectError("connection refused")
 
         monkeypatch.setattr(httpx.Client, "post", _fail_post)
+        unique_buf = io.BytesIO()
+        Image.new("RGB", (640, 320), color="ivory").save(unique_buf, format="PNG")
         fail_res = client.post(
             "/api/v1/prescriptions/upload",
             headers=patient_hdrs,
-            files={"file": ("rx_fail.png", _make_rx_png(blur=False), "image/png")},
+            files={"file": ("rx_fail.png", unique_buf.getvalue(), "image/png")},
         )
         assert fail_res.status_code == 201
         fail_body = fail_res.json()

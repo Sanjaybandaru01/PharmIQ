@@ -1,29 +1,39 @@
 """Private Dockerized Tesseract OCR microservice for PHARMIQ."""
 
+from contextlib import asynccontextmanager
 import hmac
 import logging
 import os
 
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
 
 from ocr_engine import (
     OCRProcessingError,
     extract_document_with_tesseract,
     get_tesseract_info,
+    warmup_ocr_engine,
 )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("pharmiq.ocr_service")
 
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    warmup_ocr_engine()
+    yield
+
+
 app = FastAPI(
     title="PHARMIQ Private Tesseract OCR Service",
     version="1.0.0",
+    lifespan=lifespan,
     docs_url=None,
     redoc_url=None,
 )
 
 
-def _verify_service_token(x_ocr_service_token: str | None) -> None:
+def _verify_service_token(x_ocr_service_token: str | None = Header(default=None)) -> None:
     expected = os.getenv("OCR_SERVICE_TOKEN", "").strip()
     if not expected:
         raise HTTPException(
@@ -49,13 +59,11 @@ def health():
     }
 
 
-@app.post("/ocr/extract")
+@app.post("/ocr/extract", dependencies=[Depends(_verify_service_token)])
 async def extract_ocr(
     file: UploadFile = File(...),
-    x_ocr_service_token: str | None = Header(default=None),
 ):
     """Run stateless Tesseract OCR on uploaded prescription image or PDF bytes."""
-    _verify_service_token(x_ocr_service_token)
     file_bytes = await file.read()
     try:
         result = extract_document_with_tesseract(

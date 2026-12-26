@@ -39,10 +39,15 @@ def ensure_db_initialized() -> None:
     if settings.is_vercel and not settings.is_postgres:
         # Never use ephemeral/read-only SQLite in Vercel serverless production.
         return
-    Base.metadata.create_all(bind=engine)
+    # Production Postgres schema is managed via Alembic; avoid 25+ DDL introspection queries on cold start.
+    if not (settings.is_postgres and (settings.is_vercel or settings.ENVIRONMENT == "production")):
+        Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     try:
-        seed_reference_catalogue(db)
+        from app.models.medicine import MedicineCatalogue
+
+        if db.query(MedicineCatalogue.id).first() is None:
+            seed_reference_catalogue(db)
         _db_initialized = True
     finally:
         db.close()

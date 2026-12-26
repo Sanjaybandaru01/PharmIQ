@@ -3,6 +3,7 @@
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
 from app.ai.availability_search import (
@@ -10,6 +11,7 @@ from app.ai.availability_search import (
     find_nearby_verified_pharmacies,
     search_medicine_offers,
 )
+from app.core.cache import public_reference_cache
 from app.db.session import get_db
 from app.models.enums import CatalogueVerificationStatus, PharmacyVerificationStatus, StockStatus
 from app.models.medicine import InventoryItem, MedicineBrand, MedicineCatalogue
@@ -66,6 +68,13 @@ def list_verified_catalogue(
     db: Session = Depends(get_db),
 ):
     """List verified medicines and brands from the PHARMIQ catalogue."""
+    cache_key = None
+    if not q and not category:
+        cache_key = "catalogue:verified_all"
+        cached = public_reference_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     meds = (
         db.query(MedicineCatalogue)
         .options(
@@ -116,7 +125,10 @@ def list_verified_catalogue(
                 if b.deleted_at is None
             ],
         })
-    return {"total": len(results), "items": results}
+    payload = {"total": len(results), "items": results}
+    if cache_key:
+        public_reference_cache.set(cache_key, payload, ttl_seconds=60)
+    return payload
 
 
 @router.get("/pharmacies/nearby")
@@ -129,18 +141,25 @@ def get_nearby_pharmacies(
 ):
     """Discover approved nearby pharmacies sorted by actual distance."""
     nearby = find_nearby_verified_pharmacies(db, latitude=lat, longitude=lng, radius_km=radius_km, city=city)
+    if not nearby:
+        return {"total": 0, "items": []}
+
+    pharmacy_ids = [ph.id for ph, _ in nearby]
+    stock_counts_rows = (
+        db.query(InventoryItem.pharmacy_id, func.count(InventoryItem.id))
+        .filter(
+            InventoryItem.pharmacy_id.in_(pharmacy_ids),
+            InventoryItem.deleted_at.is_(None),
+            InventoryItem.is_marked_unavailable.is_(False),
+            InventoryItem.available_quantity > 0,
+        )
+        .group_by(InventoryItem.pharmacy_id)
+        .all()
+    )
+    stock_counts = {row[0]: int(row[1]) for row in stock_counts_rows}
+
     items = []
     for ph, dist in nearby:
-        in_stock_count = (
-            db.query(InventoryItem)
-            .filter(
-                InventoryItem.pharmacy_id == ph.id,
-                InventoryItem.deleted_at.is_(None),
-                InventoryItem.is_marked_unavailable.is_(False),
-                InventoryItem.available_quantity > 0,
-            )
-            .count()
-        )
         items.append({
             "id": ph.id,
             "name": ph.name,
@@ -154,7 +173,7 @@ def get_nearby_pharmacies(
             "hours_verified": ph.hours_verified,
             "stock_freshness": ph.stock_freshness_mode.value,
             "last_inventory_sync_at": ph.last_inventory_sync_at.isoformat() if ph.last_inventory_sync_at else None,
-            "available_medicine_count": in_stock_count,
+            "available_medicine_count": stock_counts.get(ph.id, 0),
         })
     return {"total": len(items), "items": items}
 

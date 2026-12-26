@@ -18,7 +18,7 @@ from app.models.enums import (
     StockStatus,
 )
 from app.models.medicine import InventoryItem, MedicineBrand, MedicineCatalogue
-from app.models.pharmacy import PharmacyProfile
+from app.models.pharmacy import PharmacyLocation, PharmacyProfile
 from app.models.prescription import PrescriptionItem
 
 STALE_THRESHOLD_HOURS = 48
@@ -92,9 +92,13 @@ def search_medicine_offers(
     sort_by: str = "distance_asc",  # distance_asc | distance_desc | price_asc | price_desc
 ) -> List[dict]:
     """Search verified medicine inventory across nearby approved pharmacies."""
-    items = (
+    id_set = set(medicine_ids) if medicine_ids else None
+    has_coords = latitude is not None and longitude is not None
+
+    q_stmt = (
         db.query(InventoryItem)
         .join(InventoryItem.pharmacy)
+        .join(PharmacyProfile.location)
         .join(InventoryItem.brand)
         .join(MedicineBrand.medicine)
         .options(
@@ -107,14 +111,29 @@ def search_medicine_offers(
             PharmacyProfile.deleted_at.is_(None),
             PharmacyProfile.verification_status == PharmacyVerificationStatus.APPROVED,
         )
-        .all()
     )
+    if id_set is not None:
+        q_stmt = q_stmt.filter(MedicineCatalogue.id.in_(id_set))
+    if availability == "in_stock":
+        q_stmt = q_stmt.filter(
+            InventoryItem.is_marked_unavailable.is_(False),
+            InventoryItem.available_quantity > 0,
+        )
+    if has_coords:
+        lat_delta = radius_km / 111.0 + 0.05
+        cos_lat = max(0.2, math.cos(math.radians(latitude)))
+        lng_delta = radius_km / (111.0 * cos_lat) + 0.05
+        q_stmt = q_stmt.filter(
+            PharmacyLocation.latitude >= latitude - lat_delta,
+            PharmacyLocation.latitude <= latitude + lat_delta,
+            PharmacyLocation.longitude >= longitude - lng_delta,
+            PharmacyLocation.longitude <= longitude + lng_delta,
+        )
+
+    items = q_stmt.all()
 
     offers: List[dict] = []
     q_lower = query_text.strip().lower() if query_text else None
-    id_set = set(medicine_ids) if medicine_ids else None
-
-    has_coords = latitude is not None and longitude is not None
     for item in items:
         ph = item.pharmacy
         if not ph.location:

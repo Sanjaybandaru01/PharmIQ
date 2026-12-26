@@ -9,6 +9,7 @@ import jwt
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from app.core.cache import invalidate_admin_status_cache, public_reference_cache
 from app.core.config import get_settings
 from app.core.deps import get_client_ip, get_current_user
 from app.core.security import (
@@ -369,12 +370,19 @@ def reset_password(payload: ResetPasswordRequest, db: Session = Depends(get_db))
 def system_status(db: Session = Depends(get_db)):
     """Report whether an initial platform administrator has been configured."""
     settings = get_settings()
+    if settings.ENVIRONMENT == "production":
+        cached = public_reference_cache.get("system:has_admin")
+        if cached is True:
+            return {"has_admin": True, "setup_enabled": False}
+
     admin_exists = (
         db.query(User.id)
         .filter(User.role == UserRole.ADMIN, User.deleted_at.is_(None))
         .first()
         is not None
     )
+    if admin_exists and settings.ENVIRONMENT == "production":
+        public_reference_cache.set("system:has_admin", True, ttl_seconds=60)
     setup_enabled = (not admin_exists) and bool((settings.ADMIN_SETUP_TOKEN or "").strip())
     return {"has_admin": admin_exists, "setup_enabled": setup_enabled}
 
@@ -463,6 +471,7 @@ def setup_initial_admin(
     )
     db.commit()
     db.refresh(admin_user)
+    invalidate_admin_status_cache()
     return TokenResponse(
         access_token=access_token,
         refresh_token=refresh_token,

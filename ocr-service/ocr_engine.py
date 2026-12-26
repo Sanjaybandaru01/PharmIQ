@@ -1,6 +1,7 @@
 """Stateless Tesseract OCR engine with OpenCV/Pillow preprocessing and PyMuPDF PDF rendering."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 import io
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from pytesseract import Output
 
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".pdf"}
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
-MAX_PDF_PAGES = 8
+MAX_PDF_PAGES = 5
 SHARPNESS_BLUR_THRESHOLD = 45.0
 
 
@@ -56,8 +57,9 @@ def configure_tesseract_cmd(explicit_cmd: str = "") -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=1)
 def get_tesseract_info() -> Tuple[bool, str, List[str]]:
-    """Return (available, version_string, installed_languages)."""
+    """Return cached (available, version_string, installed_languages)."""
     if not configure_tesseract_cmd():
         return False, "unavailable", []
     try:
@@ -66,6 +68,18 @@ def get_tesseract_info() -> Tuple[bool, str, List[str]]:
         return True, ver, langs
     except Exception:
         return False, "unavailable", []
+
+
+def warmup_ocr_engine() -> None:
+    """Warm up Tesseract LSTM English language data once on container startup."""
+    if not configure_tesseract_cmd():
+        return
+    try:
+        blank = np.full((48, 160), 255, dtype=np.uint8)
+        pytesseract.image_to_string(blank, lang="eng", config="--oem 3 --psm 6")
+        get_tesseract_info()
+    except Exception:
+        pass
 
 
 def preprocess_image_bytes(image_bytes: bytes) -> Tuple[List[np.ndarray], float, bool]:
@@ -93,13 +107,13 @@ def preprocess_image_bytes(image_bytes: bytes) -> Tuple[List[np.ndarray], float,
     if width <= 0 or height <= 0:
         raise OCRProcessingError("Uploaded image has invalid dimensions.")
 
-    if width < 1400:
-        scale = min(3.0, 1800.0 / float(width))
-        new_w = min(3200, int(round(width * scale)))
-        new_h = min(3200, int(round(height * scale)))
+    if width < 1200:
+        scale = min(2.5, 1400.0 / float(width))
+        new_w = min(2600, int(round(width * scale)))
+        new_h = min(2600, int(round(height * scale)))
         rgb_arr = cv2.resize(rgb_arr, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-    elif max(width, height) > 3200:
-        scale = 3200.0 / float(max(width, height))
+    elif max(width, height) > 2600:
+        scale = 2600.0 / float(max(width, height))
         rgb_arr = cv2.resize(
             rgb_arr,
             (int(round(width * scale)), int(round(height * scale))),
@@ -110,7 +124,7 @@ def preprocess_image_bytes(image_bytes: bytes) -> Tuple[List[np.ndarray], float,
     sharpness = _measure_text_sharpness(gray)
     is_blurry = sharpness < SHARPNESS_BLUR_THRESHOLD
 
-    denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=50, sigmaSpace=50)
+    denoised = cv2.bilateralFilter(gray, d=5, sigmaColor=45, sigmaSpace=45) if sharpness < 140.0 else cv2.GaussianBlur(gray, (3, 3), 0)
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(denoised)
 
     # Apply mild unsharp masking to recover edge clarity on soft/blurry camera captures
@@ -234,7 +248,7 @@ def extract_document_with_tesseract(file_bytes: bytes, filename: str, content_ty
             if doc.page_count == 0:
                 raise OCRProcessingError("Uploaded PDF contains zero pages.")
             page_count = min(doc.page_count, MAX_PDF_PAGES)
-            matrix = pymupdf.Matrix(300.0 / 72.0, 300.0 / 72.0)
+            matrix = pymupdf.Matrix(220.0 / 72.0, 220.0 / 72.0)
 
             for page_idx in range(page_count):
                 page = doc.load_page(page_idx)

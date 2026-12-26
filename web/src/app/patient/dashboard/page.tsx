@@ -1,14 +1,19 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Camera, FileText, FileUp, MapPin, Navigation, Search, Store, X } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { apiFetch } from "@/lib/api";
-import { RouteModal } from "@/components/RouteModal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { SkeletonCard } from "@/components/ui/SkeletonCard";
+
+const RouteModal = dynamic(
+  () => import("@/components/RouteModal").then((m) => m.RouteModal),
+  { ssr: false }
+);
 
 export default function PatientDashboardPage() {
   const { user, location, openLocationSelector } = useAuth();
@@ -21,22 +26,35 @@ export default function PatientDashboardPage() {
   const [uploadChoiceOpen, setUploadChoiceOpen] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
     const qs =
       location.lat !== null && location.lng !== null
         ? `?lat=${location.lat}&lng=${location.lng}`
         : "";
+    const rxReq =
+      user && user.role === "PATIENT"
+        ? apiFetch<{ items: any[] }>("/prescriptions?page_size=4").catch(() => ({ items: [] }))
+        : Promise.resolve({ items: [] });
+
     Promise.all([
-      apiFetch<{ items: any[] }>("/prescriptions?page_size=4").catch(() => ({ items: [] })),
+      rxReq,
       apiFetch<{ items: any[] }>(`/pharmacies/nearby${qs}`, {
         skipAuth: true,
       }).catch(() => ({ items: [] })),
     ])
       .then(([rx, ph]) => {
+        if (cancelled) return;
         setRecentRx(rx.items || []);
         setNearby(ph.items || []);
       })
-      .finally(() => setLoading(false));
-  }, [location]);
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [location, user?.id, user?.role]);
 
   const handleManualSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -45,15 +63,6 @@ export default function PatientDashboardPage() {
       : "/patient/medicines";
     router.push(target);
   };
-
-  if (loading) {
-    return (
-      <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 grid gap-6 md:grid-cols-2">
-        <SkeletonCard rows={4} />
-        <SkeletonCard rows={4} />
-      </div>
-    );
-  }
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 space-y-8">
@@ -130,7 +139,9 @@ export default function PatientDashboardPage() {
               Upload New →
             </Link>
           </div>
-          {recentRx.length === 0 ? (
+          {loading && recentRx.length === 0 ? (
+            <SkeletonCard rows={3} />
+          ) : recentRx.length === 0 ? (
             <p className="text-sm text-[#70817E]">No prescriptions uploaded yet.</p>
           ) : (
             <div className="space-y-3">
@@ -163,7 +174,9 @@ export default function PatientDashboardPage() {
               Compare Prices →
             </Link>
           </div>
-          {nearby.length === 0 ? (
+          {loading && nearby.length === 0 ? (
+            <SkeletonCard rows={3} />
+          ) : nearby.length === 0 ? (
             <p className="text-sm text-[#70817E]">No nearby pharmacy availability found.</p>
           ) : (
             <div className="space-y-3">

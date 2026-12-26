@@ -90,9 +90,6 @@ export default function AdminDashboardPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex items-center gap-2 rounded-xl bg-[#EAF7F2] px-3.5 py-2 text-xs font-bold text-[#21865A]">
-            API: {data.system_health.api_status.toUpperCase()} • DB: {data.system_health.database_status.toUpperCase()}
-          </div>
           <button
             type="button"
             onClick={loadOverview}

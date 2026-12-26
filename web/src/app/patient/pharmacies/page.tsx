@@ -1,13 +1,18 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { Clock, MapPin, Navigation, Phone, Store } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { apiFetch } from "@/lib/api";
-import { RouteModal } from "@/components/RouteModal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { SkeletonCard } from "@/components/ui/SkeletonCard";
+
+const RouteModal = dynamic(
+  () => import("@/components/RouteModal").then((m) => m.RouteModal),
+  { ssr: false }
+);
 
 interface NearbyPharmacy {
   id: string;
@@ -61,7 +66,7 @@ export default function NearbyPharmaciesPage() {
         <SkeletonCard rows={5} />
       ) : pharmacies.length === 0 ? (
         <div className="pharmiq-card p-8 text-center text-sm text-[#70817E]">
-          No nearby verified pharmacies found. Pharmacies appear here once registered and approved by an Admin.
+          No pharmacies found in this location.
         </div>
       ) : (
         <div className="space-y-4">

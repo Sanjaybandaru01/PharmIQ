@@ -1,12 +1,13 @@
 """End-to-end AI prescription OCR, extraction, formulation matching, and safety pipeline."""
 
 from datetime import datetime, timezone
+import hashlib
 
 from sqlalchemy.orm import Session
 
 from app.ai.extraction_service import extract_medicine_from_line
 from app.ai.matching_engine import match_medicine_formulation
-from app.ai.ocr_service import OCRExtractionError, get_ocr_provider
+from app.ai.ocr_service import OCRDocumentResult, OCRExtractionError, OCRLineResult, get_ocr_provider
 from app.ai.safety_uncertainty import UNCLEAR_MEDICINE_WARNING, assess_item_safety
 from app.core.storage import get_storage_provider
 from app.models.enums import (
@@ -46,7 +47,59 @@ def run_prescription_ai_pipeline(db: Session, prescription_id: str) -> AIProcess
 
     try:
         file_bytes = storage.read_bytes(rx.storage_object_key)
-        ocr_doc = provider.extract_document(file_bytes, rx.original_filename, rx.content_type)
+        file_sha256 = hashlib.sha256(file_bytes).hexdigest()
+
+        # Reuse prior OCR lines when the SAME authenticated patient retries the identical file
+        ocr_doc = None
+        prior_rx_ids = (
+            db.query(Prescription.id)
+            .filter(
+                Prescription.patient_user_id == rx.patient_user_id,
+                Prescription.id != rx.id,
+                Prescription.deleted_at.is_(None),
+            )
+            .order_by(Prescription.created_at.desc())
+            .limit(15)
+            .all()
+        )
+        if prior_rx_ids:
+            prior_jobs = (
+                db.query(AIProcessingJob)
+                .filter(
+                    AIProcessingJob.prescription_id.in_([r[0] for r in prior_rx_ids]),
+                    AIProcessingJob.status.in_([AIJobStatus.COMPLETED, AIJobStatus.REVIEW_REQUIRED]),
+                )
+                .order_by(AIProcessingJob.created_at.desc())
+                .all()
+            )
+            for pj in prior_jobs:
+                meta = pj.extracted_structured_data or {}
+                if isinstance(meta, dict) and meta.get("file_sha256") == file_sha256 and isinstance(meta.get("raw_lines"), list):
+                    reused_lines = [
+                        OCRLineResult(
+                            line_number=int(entry["line_number"]),
+                            raw_text=str(entry["raw_text"]),
+                            confidence=float(entry["confidence"]),
+                            is_illegible=bool(entry.get("is_illegible", False)),
+                            attached_quantity=entry.get("attached_quantity"),
+                            attached_instructions=entry.get("attached_instructions"),
+                        )
+                        for entry in meta["raw_lines"]
+                    ]
+                    ocr_doc = OCRDocumentResult(
+                        provider_name=pj.provider_name,
+                        model_version=pj.model_version,
+                        ocr_configured=True,
+                        prescriber_name=None,
+                        prescribed_date=None,
+                        lines=reused_lines,
+                        processing_ms=1,
+                        notice=meta.get("notice"),
+                    )
+                    break
+
+        if ocr_doc is None:
+            ocr_doc = provider.extract_document(file_bytes, rx.original_filename, rx.content_type)
 
         rx.prescriber_name = None
         rx.prescribed_date = None
@@ -157,6 +210,18 @@ def run_prescription_ai_pipeline(db: Session, prescription_id: str) -> AIProcess
         job.extracted_structured_data = {
             "ocr_configured": ocr_doc.ocr_configured,
             "notice": ocr_doc.notice,
+            "file_sha256": file_sha256,
+            "raw_lines": [
+                {
+                    "line_number": ln.line_number,
+                    "raw_text": ln.raw_text,
+                    "confidence": ln.confidence,
+                    "is_illegible": ln.is_illegible,
+                    "attached_quantity": ln.attached_quantity,
+                    "attached_instructions": ln.attached_instructions,
+                }
+                for ln in ocr_doc.lines
+            ],
             "items": extracted_summary,
         }
         job.confidence_scores = confidences

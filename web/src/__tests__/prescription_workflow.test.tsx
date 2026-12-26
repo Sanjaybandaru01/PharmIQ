@@ -200,12 +200,11 @@ describe("PHARMIQ 3-Step Prescription Upload, Verify, and Availability Workflow"
     });
     fireEvent.click(screen.getByText("Extract Medicines"));
 
-    // Step 2: Verify Your Medicines screen appears with Tesseract OCR active
+    // Step 2: Verify Your Medicines screen appears cleanly without technical OCR provider labels
     await waitFor(() => {
       expect(screen.getByTestId("step-2-verify")).toBeInTheDocument();
     });
-    expect(screen.getByTestId("active-ocr-provider")).toHaveTextContent(/Tesseract OCR/i);
-    expect(screen.queryByText(/DOCUMENT_INTELLIGENCE|Azure/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Tesseract|DOCUMENT_INTELLIGENCE|Azure/i)).not.toBeInTheDocument();
     expect(screen.getByText("Verify Your Medicines")).toBeInTheDocument();
     expect(screen.getByText("Needs verification")).toBeInTheDocument();
     expect(screen.getByText("Re-upload Prescription")).toBeInTheDocument();
@@ -266,7 +265,7 @@ describe("PHARMIQ 3-Step Prescription Upload, Verify, and Availability Workflow"
     });
     fireEvent.click(screen.getByText("Extract Medicines"));
 
-    expect(await screen.findByText(/Tesseract OCR service failed/i)).toBeInTheDocument();
+    expect(await screen.findByText(/We couldn't read this prescription\. You can enter medicines manually\./i)).toBeInTheDocument();
     const manualBtn = screen.getByRole("button", { name: /Enter Medicines Manually Instead/i });
     fireEvent.click(manualBtn);
 

@@ -20,6 +20,7 @@ from app.core.config import get_settings  # noqa: E402
 get_settings.cache_clear()
 
 from app.db.base import Base  # noqa: E402
+from app.core.cache import public_reference_cache  # noqa: E402
 from app.db.session import get_db  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.seed import seed_demo_data  # noqa: E402
@@ -43,6 +44,7 @@ TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=test_
 
 @pytest.fixture(scope="function")
 def db_session():
+    public_reference_cache.clear()
     Base.metadata.drop_all(bind=test_engine)
     Base.metadata.create_all(bind=test_engine)
     db = TestingSessionLocal()

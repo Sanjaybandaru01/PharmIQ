@@ -4,10 +4,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import or_
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.ai.normalisation_service import build_formulation_signature, normalize_ingredient_name
+from app.core.cache import invalidate_catalogue_cache
 from app.core.deps import get_client_ip, require_roles
 from app.core.storage import get_storage_provider
 from app.db.session import get_db
@@ -46,18 +47,42 @@ def get_admin_dashboard(
     _admin: User = Depends(require_roles(UserRole.ADMIN)),
     db: Session = Depends(get_db),
 ):
-    total_patients = db.query(User).filter(User.role == UserRole.PATIENT, User.deleted_at.is_(None)).count()
-    total_owners = db.query(User).filter(User.role == UserRole.PHARMACY_OWNER, User.deleted_at.is_(None)).count()
-    base_ph = db.query(PharmacyProfile).filter(PharmacyProfile.deleted_at.is_(None))
-    total_pharmacies = base_ph.count()
-    pending_pharmacies = base_ph.filter(PharmacyProfile.verification_status == PharmacyVerificationStatus.PENDING).count()
-    approved_pharmacies = base_ph.filter(PharmacyProfile.verification_status == PharmacyVerificationStatus.APPROVED).count()
-    rejected_pharmacies = base_ph.filter(PharmacyProfile.verification_status == PharmacyVerificationStatus.REJECTED).count()
-    total_medicines = db.query(MedicineCatalogue).filter(MedicineCatalogue.deleted_at.is_(None)).count()
-    total_prescriptions = db.query(Prescription).filter(Prescription.deleted_at.is_(None)).count()
-    total_ai_jobs = db.query(AIProcessingJob).count()
-    review_ai_jobs = db.query(AIProcessingJob).filter(AIProcessingJob.requires_professional_review.is_(True)).count()
-    failed_ai_jobs = db.query(AIProcessingJob).filter(AIProcessingJob.status == AIJobStatus.FAILED).count()
+    user_role_rows = (
+        db.query(User.role, func.count(User.id))
+        .filter(User.deleted_at.is_(None))
+        .group_by(User.role)
+        .all()
+    )
+    role_counts = {r[0]: int(r[1]) for r in user_role_rows}
+    total_patients = role_counts.get(UserRole.PATIENT, 0)
+    total_owners = role_counts.get(UserRole.PHARMACY_OWNER, 0)
+
+    ph_status_rows = (
+        db.query(PharmacyProfile.verification_status, func.count(PharmacyProfile.id))
+        .filter(PharmacyProfile.deleted_at.is_(None))
+        .group_by(PharmacyProfile.verification_status)
+        .all()
+    )
+    ph_counts = {r[0]: int(r[1]) for r in ph_status_rows}
+    pending_pharmacies = ph_counts.get(PharmacyVerificationStatus.PENDING, 0)
+    approved_pharmacies = ph_counts.get(PharmacyVerificationStatus.APPROVED, 0)
+    rejected_pharmacies = ph_counts.get(PharmacyVerificationStatus.REJECTED, 0)
+    total_pharmacies = sum(ph_counts.values())
+
+    total_medicines = db.query(func.count(MedicineCatalogue.id)).filter(MedicineCatalogue.deleted_at.is_(None)).scalar() or 0
+    total_prescriptions = db.query(func.count(Prescription.id)).filter(Prescription.deleted_at.is_(None)).scalar() or 0
+
+    ai_agg = (
+        db.query(
+            func.count(AIProcessingJob.id),
+            func.coalesce(func.sum(case((AIProcessingJob.requires_professional_review.is_(True), 1), else_=0)), 0),
+            func.coalesce(func.sum(case((AIProcessingJob.status == AIJobStatus.FAILED, 1), else_=0)), 0),
+        )
+        .one()
+    )
+    total_ai_jobs = int(ai_agg[0] or 0)
+    review_ai_jobs = int(ai_agg[1] or 0)
+    failed_ai_jobs = int(ai_agg[2] or 0)
 
     return {
         "kpis": {
@@ -636,6 +661,7 @@ def admin_create_medicine(
         details={"display_name": med.display_name, "signature": signature},
     )
     db.commit()
+    invalidate_catalogue_cache()
     return {"id": med.id, "display_name": med.display_name, "formulation_signature": signature}
 
 
@@ -712,6 +738,7 @@ def admin_update_medicine(
     )
     db.commit()
     db.refresh(med)
+    invalidate_catalogue_cache()
     return {
         "id": med.id,
         "display_name": med.display_name,
@@ -752,6 +779,7 @@ def admin_deactivate_medicine(
         details={"display_name": med.display_name},
     )
     db.commit()
+    invalidate_catalogue_cache()
     return {"id": med.id, "deactivated": True}
 
 

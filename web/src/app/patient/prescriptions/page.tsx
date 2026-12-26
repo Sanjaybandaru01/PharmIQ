@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -23,8 +24,12 @@ import {
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/context/ToastContext";
 import { apiFetch, ApiError } from "@/lib/api";
-import { RouteModal } from "@/components/RouteModal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
+
+const RouteModal = dynamic(
+  () => import("@/components/RouteModal").then((m) => m.RouteModal),
+  { ssr: false }
+);
 
 interface RxItem {
   id: string;
@@ -284,10 +289,10 @@ export default function PrescriptionWorkflowPage() {
       });
 
       if (created.ai_job?.status === "FAILED") {
-        const errMsg = created.ai_job.error_message || "Tesseract OCR could not process the uploaded file.";
+        const errMsg = "We couldn't read this prescription. You can enter medicines manually.";
         setUploadError(errMsg);
         setFailedRx(created);
-        showToast("OCR failed", errMsg, "error");
+        showToast("Unable to process prescription", errMsg, "error");
         return;
       }
 
@@ -496,17 +501,9 @@ export default function PrescriptionWorkflowPage() {
           <h1 className="font-heading text-2xl sm:text-3xl font-extrabold text-[#123D46]">
             Prescription Medicine Finder
           </h1>
-          <div className="flex flex-wrap items-center gap-2 mt-1">
-            <p className="text-sm text-[#70817E]">
-              Upload your prescription, verify extracted medicines, and check live nearby pharmacy availability.
-            </p>
-            <span
-              data-testid="active-ocr-provider"
-              className="inline-flex items-center rounded-full bg-[#EAF7F2] border border-[#159B75]/25 px-2.5 py-0.5 text-[11px] font-bold text-[#159B75]"
-            >
-              Active OCR: Tesseract OCR
-            </span>
-          </div>
+          <p className="text-sm text-[#70817E] mt-1">
+            Upload your prescription, verify extracted medicines, and check nearby pharmacy availability.
+          </p>
         </div>
 
         <ol className="flex items-center gap-2 text-xs font-semibold" aria-label="Workflow steps">
@@ -667,7 +664,7 @@ export default function PrescriptionWorkflowPage() {
                   >
                     {uploading ? (
                       <>
-                        <Loader2 className="w-4 h-4 animate-spin" /> Processing OCR & Extracting Medicines...
+                        <Loader2 className="w-4 h-4 animate-spin" /> Reading your prescription...
                       </>
                     ) : (
                       "Extract Medicines"

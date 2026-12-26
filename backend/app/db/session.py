@@ -18,8 +18,14 @@ engine_kwargs: dict = {
 if db_url.startswith("sqlite"):
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
-    if settings.use_serverless_null_pool:
+    if settings.USE_NULL_POOL:
         engine_kwargs["poolclass"] = NullPool
+    else:
+        # Compact warm pool for Fluid Compute / long-lived workers; avoids repeated TLS handshakes per request.
+        engine_kwargs["pool_size"] = 2
+        engine_kwargs["max_overflow"] = 3
+        engine_kwargs["pool_recycle"] = 300
+        engine_kwargs["pool_timeout"] = 10
     # Supavisor / PgBouncer transaction poolers (:6543) do not support prepared statements in psycopg3.
     if ":6543" in db_url or settings.use_serverless_null_pool:
         engine_kwargs["connect_args"] = {"prepare_threshold": None}

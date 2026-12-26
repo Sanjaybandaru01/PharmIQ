@@ -78,12 +78,21 @@ export async function apiFetch<T = unknown>(
     }
   }
 
-  let res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...fetchOpts, headers });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...fetchOpts, headers });
+  } catch {
+    throw new ApiError(0, "NETWORK_ERROR", "Connection problem. Please try again.");
+  }
   if (res.status === 401 && !skipAuth) {
     const newAccess = await tryRefreshToken();
     if (newAccess) {
       headers.set("Authorization", `Bearer ${newAccess}`);
-      res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...fetchOpts, headers });
+      try {
+        res = await fetch(`${API_BASE}${path}`, { cache: "no-store", ...fetchOpts, headers });
+      } catch {
+        throw new ApiError(0, "NETWORK_ERROR", "Connection problem. Please try again.");
+      }
     }
   }
 

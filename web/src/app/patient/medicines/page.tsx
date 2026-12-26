@@ -1,15 +1,20 @@
 "use client";
 
 import React, { Suspense, useCallback, useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { useSearchParams } from "next/navigation";
 import { MapPin, Navigation, Pill, Search, ShieldCheck, Store } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/context/ToastContext";
 import { apiFetch, ApiError } from "@/lib/api";
-import { RouteModal } from "@/components/RouteModal";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { SkeletonCard } from "@/components/ui/SkeletonCard";
+
+const RouteModal = dynamic(
+  () => import("@/components/RouteModal").then((m) => m.RouteModal),
+  { ssr: false }
+);
 
 interface MedicineOffer {
   inventory_item_id: string;
@@ -43,6 +48,7 @@ function MedicineAvailabilityContent() {
   const params = useSearchParams();
 
   const [query, setQuery] = useState(params.get("q") || "");
+  const [debouncedQuery, setDebouncedQuery] = useState(params.get("q") || "");
   const [medicineIdsParam, setMedicineIdsParam] = useState(params.get("medicine_ids") || "");
   const [priceSort, setPriceSort] = useState<"" | "price_asc" | "price_desc">("");
   const [distanceSort, setDistanceSort] = useState<"distance_asc" | "distance_desc">("distance_asc");
@@ -54,7 +60,14 @@ function MedicineAvailabilityContent() {
 
   const activeSort = priceSort || distanceSort;
 
-  const loadOffers = useCallback(async () => {
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(query);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const loadOffers = useCallback(async (overrideQuery?: string) => {
     setLoading(true);
     try {
       const qs = new URLSearchParams({
@@ -65,10 +78,11 @@ function MedicineAvailabilityContent() {
         qs.set("lat", String(location.lat));
         qs.set("lng", String(location.lng));
       }
-      if (medicineIdsParam && !query.trim()) {
+      const qStr = (overrideQuery !== undefined ? overrideQuery : debouncedQuery).trim();
+      if (medicineIdsParam && !qStr) {
         qs.set("medicine_ids", medicineIdsParam);
-      } else if (query.trim()) {
-        qs.set("q", query.trim());
+      } else if (qStr) {
+        qs.set("q", qStr);
       }
 
       const res = await apiFetch<{ items: MedicineOffer[] }>(`/medicines/search?${qs.toString()}`, {
@@ -80,7 +94,7 @@ function MedicineAvailabilityContent() {
     } finally {
       setLoading(false);
     }
-  }, [location, activeSort, availabilityFilter, medicineIdsParam, query, showToast]);
+  }, [location, activeSort, availabilityFilter, medicineIdsParam, debouncedQuery, showToast]);
 
   useEffect(() => {
     loadOffers();
@@ -89,7 +103,8 @@ function MedicineAvailabilityContent() {
   const handleManualSearch = (e: React.FormEvent) => {
     e.preventDefault();
     setMedicineIdsParam("");
-    loadOffers();
+    setDebouncedQuery(query);
+    loadOffers(query);
   };
 
   return (
