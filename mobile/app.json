@@ -1,0 +1,22 @@
+{
+  "expo": {
+    "name": "PHARMIQ",
+    "slug": "pharmiq-patient",
+    "version": "1.0.0",
+    "scheme": "pharmiq",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "plugins": [
+      "expo-router",
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "PHARMIQ uses your camera to scan paper prescriptions for AI medicine extraction."
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

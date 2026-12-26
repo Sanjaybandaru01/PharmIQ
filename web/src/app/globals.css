@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+:root {
+  --pharmiq-green: #159B75;
+  --pharmiq-deep-teal: #123D46;
+  --pharmiq-secondary-teal: #27B6A0;
+  --pharmiq-mint: #EAF7F2;
+  --pharmiq-soft-bg: #F6FAF9;
+  --pharmiq-white: #FFFFFF;
+  --pharmiq-text: #172B2B;
+  --pharmiq-text-secondary: #70817E;
+  --pharmiq-success: #21865A;
+  --pharmiq-warning: #E6A23C;
+  --pharmiq-error: #D9534F;
+}
+
+body {
+  background-color: var(--pharmiq-soft-bg);
+  color: var(--pharmiq-text);
+  font-family: var(--font-inter), "Inter", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1, h2, h3, h4, .font-heading {
+  font-family: var(--font-manrope), "Manrope", system-ui, -apple-system, sans-serif;
+}
+
+.pharmiq-card {
+  background: var(--pharmiq-white);
+  border: 1px solid rgba(18, 61, 70, 0.08);
+  border-radius: 16px;
+  box-shadow: 0 4px 20px -4px rgba(18, 61, 70, 0.05), 0 1px 4px rgba(18, 61, 70, 0.04);
+}
+
+.pharmiq-gradient-primary {
+  background: linear-gradient(135deg, #159B75 0%, #27B6A0 100%);
+}
+
+.pharmiq-gradient-hero {
+  background: linear-gradient(135deg, #123D46 0%, #159B75 100%);
+}
+
+@keyframes pulse-subtle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.6; }
+}
+
+.skeleton-pulse {
+  animation: pulse-subtle 1.6s ease-in-out infinite;
+  background-color: #E2ECE9;
+  border-radius: 10px;
+}

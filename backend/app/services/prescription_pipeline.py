@@ -1,0 +1,198 @@
+"""End-to-end AI prescription OCR, extraction, formulation matching, and safety pipeline."""
+
+from datetime import datetime, timezone
+
+from sqlalchemy.orm import Session
+
+from app.ai.extraction_service import extract_medicine_from_line
+from app.ai.matching_engine import match_medicine_formulation
+from app.ai.ocr_service import OCRExtractionError, get_ocr_provider
+from app.ai.safety_uncertainty import UNCLEAR_MEDICINE_WARNING, assess_item_safety
+from app.core.storage import get_storage_provider
+from app.models.enums import (
+    AIJobStatus,
+    MedicineReviewStatus,
+    NotificationType,
+    PrescriptionStatus,
+)
+from app.models.prescription import AIProcessingJob, Prescription, PrescriptionItem
+from app.services.notifications import create_notification
+
+
+def run_prescription_ai_pipeline(db: Session, prescription_id: str) -> AIProcessingJob:
+    """Execute OCR -> Extraction -> Normalisation & Matching -> Safety Check.
+
+    Never fabricates medicines when OCR fails or produces no readable lines.
+    """
+    rx = db.get(Prescription, prescription_id)
+    if not rx:
+        raise ValueError(f"Prescription {prescription_id} not found")
+
+    rx.status = PrescriptionStatus.PROCESSING
+    db.flush()
+
+    storage = get_storage_provider()
+    provider = get_ocr_provider()
+
+    job = AIProcessingJob(
+        prescription_id=rx.id,
+        input_reference=rx.storage_object_key,
+        provider_name=getattr(provider, "PROVIDER_NAME", "ocr_provider"),
+        model_version=getattr(provider, "MODEL_VERSION", "v1"),
+        status=AIJobStatus.RUNNING,
+    )
+    db.add(job)
+    db.flush()
+
+    try:
+        file_bytes = storage.read_bytes(rx.storage_object_key)
+        ocr_doc = provider.extract_document(file_bytes, rx.original_filename, rx.content_type)
+
+        rx.prescriber_name = None
+        rx.prescribed_date = None
+
+        for existing in list(rx.items):
+            db.delete(existing)
+        db.flush()
+
+        extracted_summary = []
+        confidences = {}
+        any_review_needed = False
+
+        if not ocr_doc.lines:
+            any_review_needed = True
+            # Surface an explicit unconfirmed entry for the patient to check/enter manually—never guess!
+            item = PrescriptionItem(
+                prescription_id=rx.id,
+                line_number=1,
+                raw_text=ocr_doc.notice or "No readable text detected",
+                extracted_name="",
+                active_ingredient=None,
+                strength=None,
+                dosage_form=None,
+                release_mechanism=None,
+                quantity=None,
+                dosage_instructions=None,
+                ocr_confidence=0.0,
+                matching_confidence=0.0,
+                review_status=MedicineReviewStatus.LOW_CONFIDENCE,
+                safety_warning=ocr_doc.notice or UNCLEAR_MEDICINE_WARNING,
+                matched_medicine_id=None,
+                patient_corrected=False,
+                original_extracted_snapshot={},
+            )
+            db.add(item)
+        else:
+            for line in ocr_doc.lines:
+                cand = extract_medicine_from_line(line)
+                match_res = match_medicine_formulation(
+                    db,
+                    ingredient_text=cand.active_ingredient or cand.brand_name,
+                    strength_text=cand.strength,
+                    dosage_form=cand.dosage_form,
+                    release_mechanism=cand.release_mechanism,
+                )
+                safety = assess_item_safety(
+                    ocr_confidence=cand.ocr_confidence,
+                    matching_confidence=match_res.confidence,
+                    is_illegible=cand.is_illegible,
+                    mismatch_reasons=match_res.mismatch_reasons,
+                    matched_medicine_id=match_res.medicine.id if match_res.medicine else None,
+                )
+                if safety.requires_professional_review:
+                    any_review_needed = True
+
+                snapshot = {
+                    "extracted_name": cand.extracted_name,
+                    "brand_name": cand.brand_name,
+                    "active_ingredient": cand.active_ingredient,
+                    "strength": cand.strength,
+                    "dosage_form": cand.dosage_form,
+                    "release_mechanism": cand.release_mechanism,
+                    "quantity": cand.quantity,
+                    "dosage_instructions": cand.dosage_instructions,
+                }
+                item = PrescriptionItem(
+                    prescription_id=rx.id,
+                    line_number=cand.line_number,
+                    raw_text=cand.raw_text,
+                    extracted_name=cand.extracted_name,
+                    brand_name=cand.brand_name,
+                    active_ingredient=cand.active_ingredient,
+                    strength=cand.strength,
+                    dosage_form=cand.dosage_form,
+                    release_mechanism=cand.release_mechanism,
+                    quantity=cand.quantity,
+                    dosage_instructions=cand.dosage_instructions,
+                    ocr_confidence=round(cand.ocr_confidence, 3),
+                    matching_confidence=round(match_res.confidence, 3),
+                    review_status=safety.review_status,
+                    safety_warning=safety.warning_message,
+                    matched_medicine_id=match_res.medicine.id if match_res.medicine else None,
+                    patient_corrected=False,
+                    original_extracted_snapshot=snapshot,
+                )
+                db.add(item)
+                extracted_summary.append({
+                    **snapshot,
+                    "ocr_confidence": round(cand.ocr_confidence, 3),
+                    "match_type": match_res.match_type,
+                    "matched_medicine_id": match_res.medicine.id if match_res.medicine else None,
+                    "requires_review": safety.requires_professional_review,
+                })
+                confidences[f"line_{cand.line_number}"] = {
+                    "ocr": round(cand.ocr_confidence, 3),
+                    "matching": round(match_res.confidence, 3),
+                }
+
+        rx.status = PrescriptionStatus.REVIEW_REQUIRED
+        job.status = AIJobStatus.REVIEW_REQUIRED if any_review_needed else AIJobStatus.COMPLETED
+        job.requires_professional_review = any_review_needed
+        job.extracted_structured_data = {
+            "ocr_configured": ocr_doc.ocr_configured,
+            "notice": ocr_doc.notice,
+            "items": extracted_summary,
+        }
+        job.confidence_scores = confidences
+        job.processing_ms = ocr_doc.processing_ms
+        job.completed_at = datetime.now(timezone.utc)
+
+        create_notification(
+            db,
+            user_id=rx.patient_user_id,
+            notification_type=(
+                NotificationType.PRESCRIPTION_REVIEW_REQUIRED
+                if any_review_needed
+                else NotificationType.PRESCRIPTION_PROCESSED
+            ),
+            title=(
+                "Prescription needs your review"
+                if any_review_needed
+                else "Prescription OCR complete"
+            ),
+            message=(
+                "Please verify extracted medicine details before checking nearby pharmacy availability."
+            ),
+            metadata={"prescription_id": rx.id},
+        )
+        db.commit()
+        db.refresh(job)
+        return job
+
+    except OCRExtractionError as exc:
+        rx.status = PrescriptionStatus.FAILED
+        job.status = AIJobStatus.FAILED
+        job.error_message = str(exc)
+        job.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(job)
+        return job
+
+    except Exception as exc:
+        rx.status = PrescriptionStatus.FAILED
+        job.status = AIJobStatus.FAILED
+        job.error_message = str(exc)
+        job.completed_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(job)
+        return job
